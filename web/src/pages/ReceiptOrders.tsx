@@ -895,7 +895,7 @@ export function ReceiptOrders() {
           {watchScanUrl ? (
             <Space size={4}>
               <PaperClipOutlined />
-              <a href={watchScanUrl} target="_blank" rel="noreferrer">{watchScanFileName || '附件'}</a>
+              <a href={toFileUrl(watchScanUrl)} target="_blank" rel="noreferrer">{watchScanFileName || '附件'}</a>
               <Popconfirm
                 title="确认删除该附件？"
                 okText="删除"

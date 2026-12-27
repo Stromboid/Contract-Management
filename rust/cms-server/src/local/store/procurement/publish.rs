@@ -571,16 +571,20 @@ impl LocalStore {
         }
         let next_stage = pos as i64;
         let next_status = chain[pos].2;
-        sqlx::query(
-            "UPDATE procurement_tasks SET stage = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE procurement_tasks SET stage = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next_stage)
         .bind(next_status)
         .bind(now_ms())
         .bind(task_id)
+        .bind(task.version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购任务已被他人修改，请刷新后重试".into()));
+        }
         tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_task_detail(task_id).await
