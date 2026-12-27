@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Popconfirm, Space, Table } from 'antd';
 import { message } from '@/utils/antdStatic';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { contractApi } from '@/api/business';
+import { usePermission } from '@/hooks/usePermission';
 import { MaterialPickerModal } from './MaterialPickerModal';
 
 /**
@@ -18,19 +19,23 @@ export function MaterialPoolTab({
   contractId: string;
   onChanged?: () => void;
 }) {
+  const canEdit = usePermission('contract:edit');
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [picker, setPicker] = useState(false);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!contractId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res: any = await contractApi.poolList(contractId);
+      if (seq !== loadSeqRef.current) return;
       setRows(Array.isArray(res) ? res : res?.list || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [contractId]);
 
@@ -62,11 +67,13 @@ export function MaterialPoolTab({
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
-      <Space>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setPicker(true)}>
-          添加物料
-        </Button>
-      </Space>
+      {canEdit && (
+        <Space>
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setPicker(true)}>
+            添加物料
+          </Button>
+        </Space>
+      )}
       <Table
         rowKey="id"
         size="small"
@@ -84,13 +91,14 @@ export function MaterialPoolTab({
             title: '操作',
             width: 90,
             fixed: 'right',
-            render: (_, row) => (
-              <Popconfirm title="确认删除该物料？其在合同清单中的行也会一并移除。" onConfirm={() => handleRemove(row.id)}>
-                <Button type="link" size="small" danger icon={<DeleteOutlined />}>
-                  删除
-                </Button>
-              </Popconfirm>
-            ),
+            render: (_, row) =>
+              canEdit ? (
+                <Popconfirm title="确认删除该物料？其在合同清单中的行也会一并移除。" onConfirm={() => handleRemove(row.id)}>
+                  <Button type="link" size="small" danger icon={<DeleteOutlined />}>
+                    删除
+                  </Button>
+                </Popconfirm>
+              ) : null,
           },
         ]}
       />

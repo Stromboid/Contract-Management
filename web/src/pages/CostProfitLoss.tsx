@@ -181,16 +181,19 @@ function ProfitEditor({ id }: { id: string }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [loadSeq] = useState(() => ({ current: 0 }));
 
   const load = async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res: any = await costApi.monthlyProfitLoss.detail(id);
+      if (seq !== loadSeq.current) return;
       setRec(res);
       setDetails(res.details || []);
       setDirty(false);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
   useEffect(() => {

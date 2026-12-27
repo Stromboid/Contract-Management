@@ -381,11 +381,12 @@ impl LocalStore {
             before.remark
         };
         let res = sqlx::query(
-            "UPDATE final_settlements SET remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ?",
+            "UPDATE final_settlements SET remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(&remark)
         .bind(now_ms())
         .bind(id)
+        .bind(project_id)
         .bind(before.version)
         .execute(&self.pool)
         .await
@@ -527,12 +528,13 @@ impl LocalStore {
             }
         }
         let res = sqlx::query(
-            "UPDATE final_settlements SET total_amount = ?, reduce_amount = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ?",
+            "UPDATE final_settlements SET total_amount = ?, reduce_amount = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(total_amount)
         .bind(reduce_amount)
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .bind(before.version)
         .execute(&mut *tx)
         .await
@@ -610,14 +612,18 @@ impl LocalStore {
         let now = now_ms();
         let mut rolled_back = false;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "UPDATE final_settlements SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
+        let res = sqlx::query(
+            "UPDATE final_settlements SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("总结算单不存在".into()));
+        }
         if before.status_code == "SETTLED" {
             let cur_exec: Option<String> = sqlx::query_scalar(
                 "SELECT exec_status FROM contracts WHERE id = ? AND deleted = 0",

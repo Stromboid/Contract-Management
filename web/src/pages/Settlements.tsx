@@ -423,13 +423,15 @@ function SettlementEditor({ contractOptions, seed }: { contractOptions: any[]; s
     }
   };
 
+  const canEdit = usePermission('settlement:edit');
+
   return (
     <EditorTabPage
       listPath={ORDER_LIST_PATH}
       title={editing ? '编辑结算单' : '新增结算单'}
       saving={saving}
       dirty={dirty}
-      onSave={submit}
+      onSave={canEdit ? submit : undefined}
     >
       <Form form={form} layout="vertical" onValuesChange={() => setDirty(true)}>
         <Row gutter={16}>

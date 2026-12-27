@@ -3,6 +3,7 @@ import { Alert, Button, Descriptions, Form, InputNumber, Modal, Select, Space, T
 import { message } from '@/utils/antdStatic';
 import { SettingOutlined } from '@ant-design/icons';
 import { financeApi } from '@/api/modules';
+import { Can } from '@/components/Can';
 import { PAYMENT_MODE_OPTIONS, CUSTOM_PAYMENT_MODE } from '@/constants/paymentModes';
 
 /**
@@ -35,17 +36,23 @@ export function ContractFundParams({
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
+  const [loadSeq] = useState(() => ({ current: 0 }));
 
   const load = useCallback(() => {
+    const seq = ++loadSeq.current;
     if (!contractId) {
       setParams(null);
       return;
     }
     financeApi
       .contractParams(contractId)
-      .then((res: any) => setParams(res))
-      .catch(() => setParams(null));
-  }, [contractId]);
+      .then((res: any) => {
+        if (seq === loadSeq.current) setParams(res);
+      })
+      .catch(() => {
+        if (seq === loadSeq.current) setParams(null);
+      });
+  }, [contractId, loadSeq]);
 
   useEffect(() => {
     load();
@@ -146,9 +153,11 @@ export function ContractFundParams({
           {!hidePaymentMode && <span style={{ whiteSpace: 'nowrap' }}>付款模式：{modeLabel}</span>}
           <span style={{ whiteSpace: 'nowrap' }}>{`延期月利率：${(params.monthlyRate * 100).toFixed(2)}%`}</span>
           <span style={{ whiteSpace: 'nowrap' }}>{`宽限期：${params.graceDays} 天`}</span>
-          <Button size="small" type="link" icon={<SettingOutlined />} onClick={openModal} style={{ padding: 0 }}>
-            参数设置
-          </Button>
+          <Can code="finance:edit">
+            <Button size="small" type="link" icon={<SettingOutlined />} onClick={openModal} style={{ padding: 0 }}>
+              参数设置
+            </Button>
+          </Can>
         </div>
         {modal}
       </>
@@ -171,9 +180,11 @@ export function ContractFundParams({
             <Tag color="blue" style={{ whiteSpace: 'normal', height: 'auto', lineHeight: 1.4 }}>
               {modeLabel}
             </Tag>
-            <Button size="small" type="link" icon={<SettingOutlined />} onClick={openModal}>
-              参数设置
-            </Button>
+            <Can code="finance:edit">
+              <Button size="small" type="link" icon={<SettingOutlined />} onClick={openModal}>
+                参数设置
+              </Button>
+            </Can>
           </Space>
         </Descriptions.Item>
         {/* 数值项不许折行：编辑器里（容器比原列表页窄）会把「0.60%」「7 天」断成两行 */}

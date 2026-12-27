@@ -520,15 +520,19 @@ impl LocalStore {
             .ok_or_else(|| DomainError::NotFound("物资基础信息不存在".into()))?;
         let next = if existing.status == 1 { 0 } else { 1 };
         let now = now_ms();
-        sqlx::query(
-            "UPDATE material_bases SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE material_bases SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("数据已被其他用户修改，请刷新后重试".into()));
+        }
         self.get_material_base(id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换物资状态后读取失败".into()))
@@ -585,14 +589,17 @@ impl LocalStore {
             }
         }
         let now = now_ms();
-        sqlx::query(
-            "UPDATE material_bases SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE material_bases SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("物资基础信息不存在".into()));
+        }
         Ok(true)
     }
 
@@ -1303,7 +1310,7 @@ impl LocalStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::Conflict("数据已被其他用户修改，请刷新后重试".into()));
         }
-        let _ = self.b2_sync_ledger_by_contract(&existing.contract_id).await;
+        self.b2_sync_ledger_by_contract(&existing.contract_id).await?;
         self.get_contract_material_by_id(id)
             .await?
             .ok_or_else(|| DomainError::Internal("更新合同物资清单行后读取失败".into()))
@@ -1321,15 +1328,18 @@ impl LocalStore {
         self.assert_contract_in_project(&existing.contract_id, project_id)
             .await?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE contract_materials SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contract_materials SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        let _ = self.b2_sync_ledger_by_contract(&existing.contract_id).await;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("合同物资清单行不存在".into()));
+        }
+        self.b2_sync_ledger_by_contract(&existing.contract_id).await?;
         Ok(true)
     }
 
@@ -1384,7 +1394,7 @@ impl LocalStore {
         let now = now_ms();
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         for (id, sort) in pairs {
-            sqlx::query("UPDATE contract_materials SET sort_order = ?, synced = 0, updated_at = ? WHERE id = ?")
+            sqlx::query("UPDATE contract_materials SET sort_order = ?, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0")
                 .bind(sort)
                 .bind(now)
                 .bind(&id)

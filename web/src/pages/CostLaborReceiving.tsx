@@ -194,15 +194,18 @@ function DocEditor({ id }: { id: string }) {
   const [rows, setRows] = useState<DetailRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [loadSeq] = useState(() => ({ current: 0 }));
 
   const load = async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res: any = await costApi.laborReceiving.docDetail(id);
+      if (seq !== loadSeq.current) return;
       setDoc(res);
       setRows(res.details || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
   useEffect(() => {

@@ -789,16 +789,22 @@ impl LocalStore {
         };
         if inv.status_code.as_deref() != Some(next_status) {
             let now = now_ms();
-            sqlx::query(
-                "UPDATE invoices SET status_code = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
+            let res = sqlx::query(
+                "UPDATE invoices SET status_code = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND status_code = 'WAIT_VERIFY' AND deleted = 0",
             )
             .bind(next_status)
             .bind(now)
             .bind(id)
             .bind(project_id)
+            .bind(inv.version)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "发票状态已被其他用户修改，请刷新后重试".into(),
+                ));
+            }
         }
         self.get_invoice_detail(project_id, id)
             .await?

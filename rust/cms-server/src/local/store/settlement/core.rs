@@ -823,18 +823,22 @@ impl LocalStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE settlements SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
+        let res = sqlx::query(
+            "UPDATE settlements SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("结算单不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
 
         if let Some(ref cid) = before.contract_id {
-            let _ = self.b2_sync_ledger_by_contract(cid).await;
+            self.b2_sync_ledger_by_contract(cid).await?;
         }
         Ok(true)
     }

@@ -648,13 +648,19 @@ function MilestoneCard({ contractId, archived }: { contractId: string; archived:
   const [rows, setRows] = useState<any[] | null>(null);
   const [editing, setEditing] = useState(false);
   const [form] = Form.useForm();
+  const [loadSeq] = useState(() => ({ current: 0 }));
 
   const load = useCallback(() => {
+    const seq = ++loadSeq.current;
     contractApi
       .milestones(contractId)
-      .then((d: any) => setRows(d || []))
-      .catch(() => setRows([]));
-  }, [contractId]);
+      .then((d: any) => {
+        if (seq === loadSeq.current) setRows(d || []);
+      })
+      .catch(() => {
+        if (seq === loadSeq.current) setRows([]);
+      });
+  }, [contractId, loadSeq]);
   useEffect(() => load(), [load]);
 
   const [saving, setSaving] = useState(false);

@@ -148,6 +148,7 @@ export function ContractDraft() {
   // ==================== 起草编辑器：进入时拉详情 ====================
   useEffect(() => {
     if (!recordId) return;
+    let alive = true;
     setPreviewed(false); // 需求修正3：打开/切换草稿时重置预览确认状态
     setActiveTab('pool');
     setDirty(false);
@@ -155,6 +156,7 @@ export function ContractDraft() {
     contractApi
       .detail(recordId)
       .then((detail: any) => {
+        if (!alive) return;
         setEditing(detail);
         basicForm.setFieldsValue({
           code: detail.code,
@@ -176,6 +178,9 @@ export function ContractDraft() {
         editorTab.setTitle(`合同起草 · ${detail.code || ''}`.trim());
       })
       .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
     // recordId 是种子之外的唯一依赖（详情只按它拉一次）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recordId]);
@@ -398,7 +403,7 @@ export function ContractDraft() {
           title="新增合同草稿"
           saving={creating}
           saveText="创建草稿"
-          onSave={handleCreate}
+          onSave={canEdit ? handleCreate : undefined}
           // 「创建草稿」只建单据、不关标签（随后换成该草稿的编辑器标签）
           closeOnSave={false}
           dirty={dirty}
@@ -460,7 +465,7 @@ export function ContractDraft() {
           }
           saving={saving}
           saveText="保存（草稿）"
-          onSave={() => saveBasic()}
+          onSave={canEdit ? () => saveBasic() : undefined}
           // 起草是多步的（基础信息 → 清单 → 预览 → 发布）；「保存」不关标签，只有「发布」才关
           closeOnSave={false}
           dirty={dirty}
@@ -472,20 +477,22 @@ export function ContractDraft() {
             </Space>
           }
           footerExtra={
-            /* 需求修正3：预览确认无误后发布按钮才可用（禁用态也要能问出原因，故包一层 span 给 Tooltip） */
-            <Tooltip title={previewed ? '发布合同' : '请先点击「预览合同」并确认无误'}>
-              <span>
-                <Button
-                  type="primary"
-                  icon={<SendOutlined />}
-                  loading={publishing}
-                  disabled={!previewed}
-                  onClick={handlePublish}
-                >
-                  发布（完成）
-                </Button>
-              </span>
-            </Tooltip>
+            canEdit ? (
+              /* 需求修正3：预览确认无误后发布按钮才可用（禁用态也要能问出原因，故包一层 span 给 Tooltip） */
+              <Tooltip title={previewed ? '发布合同' : '请先点击「预览合同」并确认无误'}>
+                <span>
+                  <Button
+                    type="primary"
+                    icon={<SendOutlined />}
+                    loading={publishing}
+                    disabled={!previewed}
+                    onClick={handlePublish}
+                  >
+                    发布（完成）
+                  </Button>
+                </span>
+              </Tooltip>
+            ) : null
           }
         >
         {editing ? (

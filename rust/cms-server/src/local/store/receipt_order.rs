@@ -1245,7 +1245,7 @@ impl LocalStore {
                 material_contract_id = ?, material_contract_no = ?, settlement_id = ?,
                 status = 'SAVED', scan_url = ?, scan_file_name = ?, pushed_at = ?, remark = ?,
                 version = version + 1, synced = 0, updated_at = ?
-             WHERE id = ? AND version = ?",
+             WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(&supplier_id)
         .bind(pick("supplierName", before.supplier_name))
@@ -1271,6 +1271,7 @@ impl LocalStore {
         .bind(pick("remark", before.remark))
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .bind(before.version)
         .execute(&mut *tx)
         .await
@@ -1381,14 +1382,18 @@ impl LocalStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE receipt_orders SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
+        let res = sqlx::query(
+            "UPDATE receipt_orders SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("收领单不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
@@ -1398,15 +1403,17 @@ impl LocalStore {
             return Ok(());
         };
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         if order.is_asset_flag.as_deref() == Some("N") {
             sqlx::query(
                 "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE receipt_order_id = ? AND deleted = 0",
             )
             .bind(now)
             .bind(order_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
             return Ok(());
         }
         let details = order.details.unwrap_or_default();
@@ -1417,7 +1424,7 @@ impl LocalStore {
                 "SELECT name, spec, unit, category_level1, category_level2, is_asset FROM material_bases WHERE id = ? AND deleted = 0",
             )
             .bind(mid)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
             let Some(mb) = mb else { continue };
@@ -1510,7 +1517,7 @@ impl LocalStore {
             .bind(&d.id)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
@@ -1521,7 +1528,7 @@ impl LocalStore {
             )
             .bind(now)
             .bind(order_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         } else {
@@ -1530,7 +1537,7 @@ impl LocalStore {
                 "SELECT id, receipt_detail_id FROM asset_ledgers WHERE receipt_order_id = ? AND deleted = 0",
             )
             .bind(order_id)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
             let to_delete: Vec<String> = existing
@@ -1551,9 +1558,10 @@ impl LocalStore {
                     q.push_bind(lid.clone());
                 }
                 q.push(")");
-                q.build().execute(&self.pool).await.map_err(db_err)?;
+                q.build().execute(&mut *tx).await.map_err(db_err)?;
             }
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

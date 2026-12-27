@@ -361,7 +361,7 @@ impl LocalStore {
             .map_err(db_err)?;
         }
         sqlx::query(
-            "UPDATE dict_types SET code = ?, name = ?, remark = ?, sort = ?, status = ?, scope = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            "UPDATE dict_types SET code = ?, name = ?, remark = ?, sort = ?, status = ?, scope = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(&new_code)
         .bind(&name)
@@ -403,14 +403,17 @@ impl LocalStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE dict_types SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE dict_types SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("字典类型不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
@@ -565,7 +568,7 @@ impl LocalStore {
         };
         let now = now_ms();
         sqlx::query(
-            "UPDATE dict_items SET item_name = ?, sort_order = ?, status = ?, color = ?, remark = ?, ext_field1 = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            "UPDATE dict_items SET item_name = ?, sort_order = ?, status = ?, color = ?, remark = ?, ext_field1 = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(&item_name)
         .bind(sort_order)
@@ -602,15 +605,19 @@ impl LocalStore {
         }
         let next_status = if existing.status == 1 { 0 } else { 1 };
         let now = now_ms();
-        sqlx::query(
-            "UPDATE dict_items SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE dict_items SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next_status)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("数据已被其他用户修改，请刷新后重试".into()));
+        }
         self.get_dict_item_by_id(id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换字典项状态后读取失败".into()))
@@ -638,14 +645,17 @@ impl LocalStore {
             )));
         }
         let now = now_ms();
-        sqlx::query(
-            "UPDATE dict_items SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE dict_items SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("字典项不存在".into()));
+        }
         Ok(true)
     }
 

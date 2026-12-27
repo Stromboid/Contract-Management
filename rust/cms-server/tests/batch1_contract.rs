@@ -2692,3 +2692,45 @@ async fn audit12_create_contract_cross_project_idor_and_fk_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit13_repayment_fk_and_deleted_guards() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+
+    // 1. P1: create_repayment rejects non-existent / cross-project supplierId
+    let bad_rep = store
+        .create_repayment(
+            "local-default-project",
+            &json!({
+                "code": "REP-AUDIT13-001",
+                "supplierId": "non-existent-supplier",
+                "details": [{ "period": "2026-12", "amount": 100.0 }]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_rep.to_string().contains("供应商"),
+        "expected supplier FK error in repayment, got: {}",
+        bad_rep
+    );
+
+    // 2. P2: remove_material_base & remove_dict_item reject second delete
+    let mb = store
+        .create_material_base(&json!({
+            "name": "Audit13 Mat",
+            "spec": "S1",
+            "unit": "吨"
+        }))
+        .await
+        .unwrap();
+    store.remove_material_base(&mb.id).await.unwrap();
+    let second_mb = store.remove_material_base(&mb.id).await.unwrap_err();
+    assert!(
+        second_mb.to_string().contains("不存在"),
+        "second remove_material_base should NotFound, got: {}",
+        second_mb
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

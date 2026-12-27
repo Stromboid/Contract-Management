@@ -115,6 +115,7 @@ export function Initiate() {
 
   useEffect(() => {
     if (!isEditor) return;
+    let alive = true;
     setCreateStep(0);
     setDirty(false);
     form.resetFields();
@@ -137,6 +138,7 @@ export function Initiate() {
     procurementTaskApi
       .detail(seedRow.id)
       .then((d: any) => {
+        if (!alive) return;
         const task = d?.data ?? d;
         // 详情返回的 version 最权威（列表行可能来自旧缓存，没有 version 字段）
         if (typeof task?.version === 'number') {
@@ -156,6 +158,7 @@ export function Initiate() {
         });
       })
       .catch(() => {
+        if (!alive) return;
         form.setFieldsValue({
           type: seedRow.type,
           content: seedRow.content,
@@ -163,6 +166,9 @@ export function Initiate() {
           procurementCategory: seedRow.procurementCategory ?? undefined,
         });
       });
+    return () => {
+      alive = false;
+    };
     // seed 由「打开编辑器」时一次性给定，故只在进入向导时回填
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEditor]);

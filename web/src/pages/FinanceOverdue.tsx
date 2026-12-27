@@ -358,17 +358,19 @@ function PaymentModal({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [loadSeq] = useState(() => ({ current: 0 }));
 
   const load = useCallback(async () => {
     if (!contractId) return;
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res = await financeApi.overduePayments(contractId);
-      setRows(res?.list || []);
+      if (seq === loadSeq.current) setRows(res?.list || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [contractId]);
+  }, [contractId, loadSeq]);
 
   useEffect(() => {
     if (!open) return;
