@@ -545,9 +545,9 @@ impl LocalStore {
             }
         }
 
-        if let Some(ref hash) = new_hash {
+        let res = if let Some(ref hash) = new_hash {
             sqlx::query(
-                "UPDATE users SET username = ?, real_name = ?, phone = ?, email = ?, status = ?, password_hash = ?, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+                "UPDATE users SET username = ?, real_name = ?, phone = ?, email = ?, status = ?, password_hash = ?, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
             )
             .bind(&username)
             .bind(&real_name)
@@ -559,10 +559,10 @@ impl LocalStore {
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(db_err)?
         } else if revoke_tokens {
             sqlx::query(
-                "UPDATE users SET username = ?, real_name = ?, phone = ?, email = ?, status = ?, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+                "UPDATE users SET username = ?, real_name = ?, phone = ?, email = ?, status = ?, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
             )
             .bind(&username)
             .bind(&real_name)
@@ -573,10 +573,10 @@ impl LocalStore {
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(db_err)?
         } else {
             sqlx::query(
-                "UPDATE users SET username = ?, real_name = ?, phone = ?, email = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+                "UPDATE users SET username = ?, real_name = ?, phone = ?, email = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
             )
             .bind(&username)
             .bind(&real_name)
@@ -587,7 +587,10 @@ impl LocalStore {
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(db_err)?
+        };
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("用户不存在".into()));
         }
         tx.commit().await.map_err(db_err)?;
 
@@ -610,14 +613,17 @@ impl LocalStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE users SET deleted = 1, status = 0, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE users SET deleted = 1, status = 0, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("用户不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
@@ -635,8 +641,8 @@ impl LocalStore {
         }
         let hash = bcrypt::hash(password, 10).map_err(|e| DomainError::Internal(e.to_string()))?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE users SET password_hash = ?, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE users SET password_hash = ?, token_version = token_version + 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(&hash)
         .bind(now)
@@ -644,6 +650,9 @@ impl LocalStore {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("用户不存在".into()));
+        }
         self.get_user_view(id)
             .await?
             .ok_or_else(|| DomainError::Internal("重置密码后读取失败".into()))
@@ -841,8 +850,8 @@ impl LocalStore {
                 .map_err(db_err)?;
             }
         }
-        sqlx::query(
-            "UPDATE roles SET code = ?, name = ?, remark = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE roles SET code = ?, name = ?, remark = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(&code)
         .bind(&name)
@@ -853,6 +862,9 @@ impl LocalStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("角色不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
 
         self.get_role(id)
@@ -880,14 +892,17 @@ impl LocalStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE roles SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE roles SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("角色不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }

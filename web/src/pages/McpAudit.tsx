@@ -54,15 +54,24 @@ export function McpAuditPage() {
   }, []);
 
   useEffect(() => {
+    let alive = true;
     setLoading(true);
     http
       .get<any, any>('system/mcp/calls', { params: { page, pageSize, tool, result, keyword: keyword || undefined } })
       .then((res: any) => {
+        if (!alive) return;
         setCalls(res?.list || []);
         setTotal(res?.total || 0);
       })
-      .catch((e: any) => setError(e?.message || '加载失败'))
-      .finally(() => setLoading(false));
+      .catch((e: any) => {
+        if (alive) setError(e?.message || '加载失败');
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [page, pageSize, tool, result, keyword]);
 
   const toolOptions = (overview?.tools || []).map((t: ToolRow) => ({ value: t.tool, label: t.tool }));

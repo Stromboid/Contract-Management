@@ -91,11 +91,12 @@ impl LocalStore {
             return Ok(());
         };
         let start_day = self.b2_project_start_day(&pid).await;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let settlements = sqlx::query(
             "SELECT id, settle_date FROM settlements WHERE contract_id = ? AND deleted = 0 ORDER BY settle_date DESC, id DESC",
         )
         .bind(contract_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
         let mut period_of: HashMap<String, String> = HashMap::new();
@@ -112,7 +113,7 @@ impl LocalStore {
             "SELECT id, settlement_id, settle_period, invoice_date FROM invoices WHERE contract_id = ? AND settlement_id IS NOT NULL AND deleted = 0",
         )
         .bind(contract_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
         for inv in linked_invs {
@@ -128,7 +129,7 @@ impl LocalStore {
                     .bind(expected_sid)
                     .bind(now)
                     .bind(&iid)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
             }
@@ -138,7 +139,7 @@ impl LocalStore {
             "SELECT id, settlement_id, order_date FROM receipt_orders WHERE material_contract_id = ? AND settlement_id IS NOT NULL AND deleted = 0",
         )
         .bind(contract_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
         for ro in linked_ros {
@@ -152,62 +153,62 @@ impl LocalStore {
                     .bind(expected_sid)
                     .bind(now)
                     .bind(&rid)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
             }
         }
-        if period_of.is_empty() {
-            return Ok(());
-        }
-        // Link orphan invoices
-        let invs = sqlx::query(
-            "SELECT id, settle_period, invoice_date FROM invoices WHERE contract_id = ? AND settlement_id IS NULL AND deleted = 0 AND (status_code IS NULL OR status_code NOT IN ('CANCELLED', 'RED'))",
-        )
-        .bind(contract_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        for inv in invs {
-            let iid: String = inv.try_get("id").unwrap_or_default();
-            let sp: Option<String> = inv.try_get("settle_period").ok().flatten();
-            let idate: Option<String> = inv.try_get("invoice_date").ok().flatten();
-            let key = period_month_key(sp.as_deref()).or_else(|| period_key_of(start_day, idate.as_deref()));
-            if let Some(k) = key {
-                if let Some(sid) = period_of.get(&k) {
-                    sqlx::query("UPDATE invoices SET settlement_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
-                        .bind(sid)
-                        .bind(now)
-                        .bind(&iid)
-                        .execute(&self.pool)
-                        .await
-                        .map_err(db_err)?;
+        if !period_of.is_empty() {
+            // Link orphan invoices
+            let invs = sqlx::query(
+                "SELECT id, settle_period, invoice_date FROM invoices WHERE contract_id = ? AND settlement_id IS NULL AND deleted = 0 AND (status_code IS NULL OR status_code NOT IN ('CANCELLED', 'RED'))",
+            )
+            .bind(contract_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            for inv in invs {
+                let iid: String = inv.try_get("id").unwrap_or_default();
+                let sp: Option<String> = inv.try_get("settle_period").ok().flatten();
+                let idate: Option<String> = inv.try_get("invoice_date").ok().flatten();
+                let key = period_month_key(sp.as_deref()).or_else(|| period_key_of(start_day, idate.as_deref()));
+                if let Some(k) = key {
+                    if let Some(sid) = period_of.get(&k) {
+                        sqlx::query("UPDATE invoices SET settlement_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
+                            .bind(sid)
+                            .bind(now)
+                            .bind(&iid)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+            // Link orphan receipt orders
+            let ros = sqlx::query(
+                "SELECT id, order_date FROM receipt_orders WHERE material_contract_id = ? AND settlement_id IS NULL AND deleted = 0",
+            )
+            .bind(contract_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            for ro in ros {
+                let rid: String = ro.try_get("id").unwrap_or_default();
+                let od: Option<String> = ro.try_get("order_date").ok().flatten();
+                if let Some(k) = period_key_of(start_day, od.as_deref()) {
+                    if let Some(sid) = period_of.get(&k) {
+                        sqlx::query("UPDATE receipt_orders SET settlement_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
+                            .bind(sid)
+                            .bind(now)
+                            .bind(&rid)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                    }
                 }
             }
         }
-        // Link orphan receipt orders
-        let ros = sqlx::query(
-            "SELECT id, order_date FROM receipt_orders WHERE material_contract_id = ? AND settlement_id IS NULL AND deleted = 0",
-        )
-        .bind(contract_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        for ro in ros {
-            let rid: String = ro.try_get("id").unwrap_or_default();
-            let od: Option<String> = ro.try_get("order_date").ok().flatten();
-            if let Some(k) = period_key_of(start_day, od.as_deref()) {
-                if let Some(sid) = period_of.get(&k) {
-                    sqlx::query("UPDATE receipt_orders SET settlement_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
-                        .bind(sid)
-                        .bind(now)
-                        .bind(&rid)
-                        .execute(&self.pool)
-                        .await
-                        .map_err(db_err)?;
-                }
-            }
-        }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

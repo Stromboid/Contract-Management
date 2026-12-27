@@ -439,7 +439,12 @@ fn percent_decode_str(s: &str) -> Result<String, ()> {
 
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control()).collect();
-    if cleaned.trim().is_empty() { "download".into() } else { cleaned.trim().to_string() }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 async fn unique_path(dir: &Path, filename: &str) -> PathBuf {

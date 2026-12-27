@@ -222,6 +222,7 @@ function RepaymentEditor({
     const res: any = await repaymentApi.suggestCode();
     if (res?.code) {
       form.setFieldsValue({ code: res.code });
+      setDirty(true);
       setCodeStatus('success');
       setCodeHelp('');
     }

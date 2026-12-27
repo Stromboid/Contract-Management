@@ -211,11 +211,33 @@ fn compute_signature_with_headers(
 }
 
 pub fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(stripped) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
@@ -969,5 +991,10 @@ mod tests {
         assert_eq!(etag, "ok-etag");
         assert_eq!(put_attempts.load(Ordering::SeqCst), 2);
         let _ = tokio::fs::remove_file(&tmp).await;
+    }
+
+    #[test]
+    fn xml_unescape_is_single_pass() {
+        assert_eq!(xml_unescape("a&amp;lt;b&lt;c&gt;&quot;&apos;"), "a&lt;b<c>\"'");
     }
 }

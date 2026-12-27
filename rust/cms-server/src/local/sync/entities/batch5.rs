@@ -266,9 +266,10 @@ impl SyncEntityAdapter for AiAnalyticsReportSyncAdapter {
         new_version: i64,
     ) -> BoxFuture<'a, DomainResult<()>> {
         Box::pin(async move {
-            sqlx::query("UPDATE ai_analytics_reports SET version = ?, synced = 1 WHERE id = ?")
+            sqlx::query("UPDATE ai_analytics_reports SET version = ?, synced = 1 WHERE id = ? AND version = ? AND synced = 0")
                 .bind(new_version)
                 .bind(id)
+                .bind(new_version - 1)
                 .execute(&store.pool)
                 .await
                 .map_err(|e| DomainError::Storage(e.to_string()))?;

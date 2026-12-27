@@ -152,7 +152,7 @@ impl LocalStore {
             .await
             .map_err(db_err)?;
 
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE procurement_templates SET template_name = ?, content = ?, variables = ?, tags = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
             )
             .bind(&template_name)
@@ -166,6 +166,9 @@ impl LocalStore {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict("采购模板已被他人修改，请刷新后重试".into()));
+            }
             tx.commit().await.map_err(db_err)?;
 
             let updated = self

@@ -97,6 +97,7 @@ impl LocalStore {
         let mut max_sort = has.len() as i64;
         let mut added = 0i64;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for bid in &base_ids {
             if has.contains(bid) {
                 continue;
@@ -112,11 +113,12 @@ impl LocalStore {
             .bind(max_sort)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             added += 1;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(json!({ "added": added, "skipped": (base_ids.len() as i64) - added }))
     }
 
@@ -292,6 +294,7 @@ impl LocalStore {
             .unwrap_or(0);
         let mut added = 0i64;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for mid in &pool_ids {
             if has.contains(mid) {
                 continue;
@@ -309,11 +312,12 @@ impl LocalStore {
             .bind(max_sort)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             added += 1;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(json!({ "added": added, "skipped": (pool_ids.len() as i64) - added }))
     }
 
@@ -462,6 +466,7 @@ impl LocalStore {
         .await
         .map_err(db_err)?;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for r in rows {
             let rid: String = r.try_get("id").unwrap_or_default();
             let pb: Option<f64> = r.try_get("price_before_tax").ok().flatten();
@@ -476,10 +481,11 @@ impl LocalStore {
             .bind(twt)
             .bind(now)
             .bind(&rid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

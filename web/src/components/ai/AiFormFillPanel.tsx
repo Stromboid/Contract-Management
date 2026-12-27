@@ -114,8 +114,10 @@ function FillPanel() {
   );
 
   /** 上传即扫描：省掉「上传 + 点扫描」两步，失败时保留文件方便重试 */
+  const inspectSeqRef = useRef(0);
   const inspect = useCallback(
     async (f: File) => {
+      const seq = ++inspectSeqRef.current;
       setInspecting(true);
       setResult(null);
       setPicked({});
@@ -124,6 +126,7 @@ function FillPanel() {
       setTableMapping({});
       try {
         const res = await aiApi.inspect(f, formCtx);
+        if (seq !== inspectSeqRef.current) return;
         setResult(res);
         // 初始映射 = 模型建议（只采纳高置信度，低置信度留给用户判断）
         const initial: Record<string, string | undefined> = {};
@@ -136,7 +139,7 @@ function FillPanel() {
       } catch {
         // http 拦截器已弹错，这里只负责收尾
       } finally {
-        setInspecting(false);
+        if (seq === inspectSeqRef.current) setInspecting(false);
       }
     },
     [formCtx],

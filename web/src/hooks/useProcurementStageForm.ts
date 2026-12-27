@@ -148,7 +148,7 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
     (id: string) => {
       const seq = ++loadSeqRef.current;
       setDetailLoading(true);
-      load(id)
+      return load(id)
         .then((res) => {
           if (seq !== loadSeqRef.current) return;
           const d = res;
@@ -219,7 +219,7 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
     try {
       await save(taskId, withVersion(buildSavePayload(form)));
       message.success('已保存');
-      loadDetail(taskId);
+      await loadDetail(taskId);
       setDirty(false);
       setListRefresh((x) => x + 1);
     } finally {

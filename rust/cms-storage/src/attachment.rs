@@ -460,6 +460,9 @@ impl MetaDb {
         }
     }
 
+    /// 插入或覆盖同键 `pending` 记录，并返回实际落库行 ID；
+    /// 若同 `storage_key` 已存在 `committed` 记录则返回 Err，避免物理覆盖导致元数据/文件漂移。
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert_pending(
         &self,
         id: &str,
@@ -473,15 +476,16 @@ impl MetaDb {
         idempotency_key: Option<&str>,
         original_name: Option<&str>,
         mime: Option<&str>,
-    ) -> Result<(), String> {
-        match self {
+    ) -> Result<String, String> {
+        let row_id: Option<String> = match self {
             MetaDb::Postgres(pool) => {
-                sqlx::query(
+                sqlx::query_scalar(
                     r#"INSERT INTO cms_attachment_blobs
                        (id, storage_key, staging_key, driver, size_bytes, sha256, status, project_id, uploader_id, idempotency_key, original_name, mime_declared)
                        VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11)
                        ON CONFLICT (storage_key) DO UPDATE SET size_bytes=EXCLUDED.size_bytes, sha256=EXCLUDED.sha256, staging_key=EXCLUDED.staging_key, updated_at=now()
-                       WHERE cms_attachment_blobs.status = 'pending'"#,
+                       WHERE cms_attachment_blobs.status = 'pending'
+                       RETURNING id"#,
                 )
                 .bind(id)
                 .bind(storage_key)
@@ -494,18 +498,19 @@ impl MetaDb {
                 .bind(idempotency_key)
                 .bind(original_name)
                 .bind(mime)
-                .execute(pool)
+                .fetch_optional(pool)
                 .await
-                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?;
+                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?
             }
             MetaDb::Sqlite(pool) => {
                 let now = Utc::now().timestamp_millis();
-                sqlx::query(
+                sqlx::query_scalar(
                     r#"INSERT INTO cms_attachment_blobs
                        (id, storage_key, staging_key, driver, size_bytes, sha256, status, project_id, uploader_id, idempotency_key, original_name, mime_declared, created_at, updated_at)
                        VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10,?11,?12,?12)
                        ON CONFLICT (storage_key) DO UPDATE SET size_bytes=excluded.size_bytes, sha256=excluded.sha256, staging_key=excluded.staging_key, updated_at=excluded.updated_at
-                       WHERE cms_attachment_blobs.status = 'pending'"#,
+                       WHERE cms_attachment_blobs.status = 'pending'
+                       RETURNING id"#,
                 )
                 .bind(id)
                 .bind(storage_key)
@@ -519,22 +524,23 @@ impl MetaDb {
                 .bind(original_name)
                 .bind(mime)
                 .bind(now)
-                .execute(pool)
+                .fetch_optional(pool)
                 .await
-                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?;
+                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?
             }
-        }
-        Ok(())
+        };
+        row_id.ok_or_else(|| format!("附件键 {} 已存在 committed 记录，拒绝覆盖", storage_key))
     }
 
     pub async fn mark_committed(&self, id: &str) -> Result<(), String> {
-        match self {
+        let affected = match self {
             MetaDb::Postgres(pool) => {
                 sqlx::query(r#"UPDATE cms_attachment_blobs SET status='committed', committed_at=now(), updated_at=now() WHERE id=$1"#)
                     .bind(id)
                     .execute(pool)
                     .await
-                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?;
+                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?
+                    .rows_affected()
             }
             MetaDb::Sqlite(pool) => {
                 let now = Utc::now().timestamp_millis();
@@ -543,8 +549,12 @@ impl MetaDb {
                     .bind(now)
                     .execute(pool)
                     .await
-                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?;
+                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?
+                    .rows_affected()
             }
+        };
+        if affected == 0 {
+            return Err(format!("更新附件 committed 状态失败: 记录 {} 不存在", id));
         }
         Ok(())
     }
@@ -705,21 +715,29 @@ impl MetaDb {
             }
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
-        self.insert_pending(
-            &id,
-            final_key,
-            staging_key,
-            storage.driver_name(),
-            size,
-            sha256,
-            project_id,
-            uploader_id,
-            idempotency_key,
-            original_name,
-            mime,
-        )
-        .await?;
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let id = match self
+            .insert_pending(
+                &new_id,
+                final_key,
+                staging_key,
+                storage.driver_name(),
+                size,
+                sha256,
+                project_id,
+                uploader_id,
+                idempotency_key,
+                original_name,
+                mime,
+            )
+            .await
+        {
+            Ok(actual_id) => actual_id,
+            Err(e) => {
+                let _ = storage.delete(staging_key).await;
+                return Err(e);
+            }
+        };
 
         if let Err(e) = storage.promote(staging_key, final_key).await {
             let _ = storage.delete(staging_key).await;

@@ -105,10 +105,11 @@ pub(crate) async fn exec_mark_synced(
     id: &str,
     new_version: i64,
 ) -> DomainResult<()> {
-    let sql = format!("UPDATE {} SET version = ?, synced = 1 WHERE id = ?", table);
+    let sql = format!("UPDATE {} SET version = ?, synced = 1 WHERE id = ? AND version = ? AND synced = 0", table);
     sqlx::query(&sql)
         .bind(new_version)
         .bind(id)
+        .bind(new_version - 1)
         .execute(&store.pool)
         .await
         .map_err(|e| DomainError::Internal(e.to_string()))?;
