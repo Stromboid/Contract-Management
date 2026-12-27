@@ -200,6 +200,7 @@ export function PriceCompare() {
     },
     {
       title: '成交价\n不含税单价',
+      dataIndex: 'dealPrice',
       width: 140,
       align: 'right',
       render: (v: number | null | undefined, r) =>
@@ -243,6 +244,7 @@ export function PriceCompare() {
     },
     {
       title: '备注',
+      dataIndex: 'remark',
       width: 180,
       render: (v: string | null | undefined, r) =>
         editable ? (
