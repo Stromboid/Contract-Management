@@ -44,10 +44,16 @@ impl LocalStore {
             .map_err(db_err)?;
 
             let (holder_uid, expires_ms) = match &existing {
-                Some(r) => (
-                    r.try_get::<String, _>("holder_user_id").unwrap_or_default(),
-                    r.try_get::<i64, _>("expires_at").unwrap_or(0),
-                ),
+                Some(r) => {
+                    let existing_pid: String = r.try_get("project_id").unwrap_or_default();
+                    if !existing_pid.is_empty() && existing_pid != project_id {
+                        return Err(DomainError::NotFound("目标记录不属于当前项目".into()));
+                    }
+                    (
+                        r.try_get::<String, _>("holder_user_id").unwrap_or_default(),
+                        r.try_get::<i64, _>("expires_at").unwrap_or(0),
+                    )
+                }
                 None => (String::new(), 0),
             };
 

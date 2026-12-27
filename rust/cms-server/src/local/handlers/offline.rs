@@ -259,6 +259,12 @@ pub async fn acquire_claim(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let rid = request_id_from_headers(&headers);
     let auth = authenticate_local(&state.store, &headers, &Method::POST).await?;
+    let et = body
+        .get("entityType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let perm = offline_entity_permission(et, false);
+    require_permission(&auth, &[perm], rid.clone())?;
     let pid = require_project_id(
         &state.store,
         &auth,

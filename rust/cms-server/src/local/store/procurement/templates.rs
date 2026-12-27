@@ -135,6 +135,7 @@ impl LocalStore {
             let ex = row_to_proc_tpl(&existing_row);
             let ex_vars: Option<String> = existing_row.try_get("variables").ok().flatten();
             let vid = Uuid::new_v4().simple().to_string();
+            let mut tx = self.pool.begin().await.map_err(db_err)?;
             sqlx::query(
                 "INSERT INTO procurement_template_versions (id, template_id, template_name, content, variables, tags, version, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
@@ -147,12 +148,12 @@ impl LocalStore {
             .bind(ex.version)
             .bind(user_id)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
 
             sqlx::query(
-                "UPDATE procurement_templates SET template_name = ?, content = ?, variables = ?, tags = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+                "UPDATE procurement_templates SET template_name = ?, content = ?, variables = ?, tags = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
             )
             .bind(&template_name)
             .bind(&content)
@@ -161,9 +162,11 @@ impl LocalStore {
             .bind(status)
             .bind(now)
             .bind(&ex.id)
-            .execute(&self.pool)
+            .bind(ex.version)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
 
             let updated = self
                 .get_procurement_template(&ex.id)

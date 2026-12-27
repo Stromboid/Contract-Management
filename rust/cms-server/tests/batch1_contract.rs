@@ -2826,3 +2826,53 @@ async fn audit15_offline_supplier_create_no_deadlock() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit16_acquire_claim_requires_entity_write_permission() {
+    let (app, store, dir, _admin_token) = setup_app().await;
+    let pid: String = sqlx::query_scalar("SELECT id FROM permissions WHERE code = 'offline:view'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let role = store
+        .create_role(&json!({
+            "name": "OfflineViewer16",
+            "code": "offline_viewer_16",
+            "permissionIds": [pid]
+        }))
+        .await
+        .unwrap();
+    let u = store
+        .create_user(
+            &json!({
+                "username": "ro_claim_16",
+                "realName": "RO Claim 16",
+                "password": "Password123!",
+                "roleIds": [role.id]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .add_project_member("local-default-project", &u.id, "READONLY")
+        .await
+        .unwrap();
+    let ro_token = login_as(&app, "ro_claim_16", "Password123!").await;
+
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/claims",
+        &ro_token,
+        Some("local-default-project"),
+        Some(json!({
+            "entityType": "contracts",
+            "entityId": "c-claim-16"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for read-only claim acquire: {:?}", resp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

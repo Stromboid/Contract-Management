@@ -1789,7 +1789,7 @@ async fn test_8_offline_intents_conflicts_rollback_and_claims() {
     assert_eq!(cur_name.0, "我方胜出版本");
 
     // 4) EditClaim 认领 / 409 冲突 / 心跳 / 释放
-    app.seed_user_with_project("bob", "pass1234", pid, "role-bob", &["contract:read", "contract:update"])
+    app.seed_user_with_project("bob", "pass1234", pid, "role-bob", &["contract:read", "contract:update", "contract:edit"])
         .await;
     let bob_token = app.login("bob", "pass1234").await;
 
@@ -3872,7 +3872,7 @@ async fn test_15_offline_concurrency_claims_ttl_and_s3_soft_delete() {
     assert_eq!(r0["defaultPick"].as_i64(), Some(cms_offline::PICK_MANUAL as i64));
 
     // 3) EditClaim 过期接管 + 他人续期/释放 409 + purge-expired
-    app.seed_user_with_project("bob_claim", "pass1234", pid, "role-claim-b", &[])
+    app.seed_user_with_project("bob_claim", "pass1234", pid, "role-claim-b", &["contract:edit"])
         .await;
     let bob_tok = app.login("bob_claim", "pass1234").await;
 
