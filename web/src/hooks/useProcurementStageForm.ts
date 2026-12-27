@@ -7,6 +7,7 @@ import { useAuthStore } from '@/store/auth';
 import { useModuleDelete, moduleStatusOf, type ModuleListRow } from '@/components/procurement/ModuleListPage';
 import { exportTaskModuleWord } from '@/utils/procurementTaskDocs';
 import { useEditorTab, useTabRefresh } from '@/hooks/useTabs';
+import { usePermission } from '@/hooks/usePermission';
 import { useTabsStore } from '@/store/tabs';
 import { editorTabKey } from '@/utils/tabs';
 
@@ -122,8 +123,9 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
     projectAddress?: string;
   }>({});
 
+  const canEdit = usePermission('procurement:edit');
   const currentTask = detail?.task ?? null;
-  const editable = !!detail && (detail.editable || (detail.published && reEditing));
+  const editable = canEdit && !!detail && (detail.editable || (detail.published && reEditing));
 
   useEffect(() => {
     if (!currentProjectId) return;

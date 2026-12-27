@@ -9,6 +9,7 @@ import { Uploader, UploadFile } from '@/components/Uploader';
 import { PAYMENT_MODE_OPTIONS, CUSTOM_PAYMENT_MODE } from '@/constants/paymentModes';
 import { LIST_PATHS } from '@/constants/listPaths';
 import { useEditorTab } from '@/hooks/useTabs';
+import { usePermission } from '@/hooks/usePermission';
 import { useContainerWidth } from '@/hooks/useContainerWidth';
 import { useAuthStore } from '@/store/auth';
 import { sanitizeHtml } from '@/utils/sanitizeHtml';
@@ -64,9 +65,17 @@ export function ContractEditor({ seed }: { seed: unknown }) {
   }, []);
 
   // 当前项目（用于编号第3段字母简称）
+  const canEdit = usePermission('contract:edit');
   const currentProjectId = useAuthStore((s) => s.currentProjectId);
   useEffect(() => {
-    if (currentProjectId) projectApi.detail(currentProjectId).then((res: any) => setCurrentProject(res));
+    if (!currentProjectId) return;
+    let alive = true;
+    projectApi.detail(currentProjectId).then((res: any) => {
+      if (alive) setCurrentProject(res);
+    });
+    return () => {
+      alive = false;
+    };
   }, [currentProjectId]);
 
   // 编辑态：整行（含 ext）回填；新建：默认值
@@ -94,14 +103,17 @@ export function ContractEditor({ seed }: { seed: unknown }) {
   }, [editing, form, extForm]);
 
   // 自动生成合同编号（类型/子类型/项目变化时刷新）
+  const [genCodeSeq] = useState(() => ({ current: 0 }));
   const genCode = async (typeCode?: string, subTypeCode?: string) => {
     if (editing) return; // 编辑态编号不可变更
+    const seq = ++genCodeSeq.current;
     try {
       const res = await contractApi.nextCode({
         typeCode: typeCode ?? form.getFieldValue('typeCode'),
         subTypeCode: subTypeCode ?? form.getFieldValue('subTypeCode'),
         projectId: currentProjectId,
       });
+      if (seq !== genCodeSeq.current) return;
       if (res?.code) {
         form.setFieldsValue({ code: res.code });
         setCodeStatus('success');
@@ -225,7 +237,7 @@ export function ContractEditor({ seed }: { seed: unknown }) {
       title={editing ? '编辑合同' : '新建合同'}
       saving={saving}
       dirty={dirty}
-      onSave={submit}
+      onSave={canEdit ? submit : undefined}
     >
       <Form form={form} component={false} onValuesChange={() => setDirty(true)}>
         {editing?.archivedAt && (

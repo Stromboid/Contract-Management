@@ -628,6 +628,21 @@ impl LocalStore {
         } else {
             before.contract_id.clone()
         };
+        if data.get("supplierId").is_some() {
+            if let Some(ref sid) = opt_str(data, "supplierId").filter(|s| !s.is_empty()) {
+                let ok: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+                )
+                .bind(sid)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+                if ok.is_none() {
+                    return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+                }
+            }
+        }
 
         if let Some(v) = data.get("version") {
             let provided = v.as_i64().ok_or_else(|| {
@@ -1056,8 +1071,9 @@ impl LocalStore {
             let sup_name = cell(idx_sup);
             let mut supplier_id: Option<String> = None;
             if !sup_name.is_empty() {
-                let sr = sqlx::query("SELECT id FROM suppliers WHERE name = ? AND deleted = 0 LIMIT 1")
+                let sr = sqlx::query("SELECT id FROM suppliers WHERE name = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0 LIMIT 1")
                     .bind(&sup_name)
+                    .bind(project_id)
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(db_err)?;

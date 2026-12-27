@@ -115,6 +115,7 @@ impl LocalStore {
             params.interest_cap_ratio,
         );
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for (i, p) in payables.iter().enumerate() {
             let d = derived.get(&i);
             sqlx::query(
@@ -132,10 +133,11 @@ impl LocalStore {
             .bind(d.and_then(|x| x.overdue_interest))
             .bind(now)
             .bind(&p.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(params)
     }
 

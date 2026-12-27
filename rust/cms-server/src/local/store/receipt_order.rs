@@ -1332,13 +1332,13 @@ impl LocalStore {
         tx.commit().await.map_err(db_err)?;
 
         self.sync_asset_ledger_for_receipt(id).await?;
-        let _ = self.push_receipt_to_daily_report(id).await;
+        self.push_receipt_to_daily_report(id).await?;
         if let Some(ref cid) = before.material_contract_id {
-            let _ = self.b2_sync_ledger_by_contract(cid).await;
+            self.b2_sync_ledger_by_contract(cid).await?;
         }
         if let Some(ref cid) = material_contract_id {
             if before.material_contract_id.as_deref() != Some(cid.as_str()) {
-                let _ = self.b2_sync_ledger_by_contract(cid).await;
+                self.b2_sync_ledger_by_contract(cid).await?;
             }
         }
 

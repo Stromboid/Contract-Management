@@ -317,13 +317,13 @@ impl LocalStore {
         };
         let now = now_ms();
 
-        sqlx::query(
+        let res = sqlx::query(
             r#"UPDATE suppliers SET
                 name = ?, legal_person = ?, legal_phone = ?, contract_auth_person = ?,
                 contract_auth_phone = ?, contract_auth_id_no = ?, contact_name = ?,
                 contact_phone = ?, contact_email = ?, bank_name = ?, bank_account = ?,
                 address = ?, remark = ?, status = ?, version = version + 1, synced = 0, updated_at = ?
-               WHERE id = ?"#,
+               WHERE id = ? AND deleted = 0"#,
         )
         .bind(name)
         .bind(pick("legalPerson", existing.legal_person))
@@ -344,6 +344,9 @@ impl LocalStore {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("供应商不存在".into()));
+        }
 
         self.get_supplier(id)
             .await?
@@ -351,24 +354,29 @@ impl LocalStore {
     }
 
     pub async fn toggle_supplier(&self, id: &str) -> DomainResult<Supplier> {
-        let row = sqlx::query("SELECT status FROM suppliers WHERE id = ? AND deleted = 0")
+        let row = sqlx::query("SELECT status, version FROM suppliers WHERE id = ? AND deleted = 0")
             .bind(id)
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)?
             .ok_or_else(|| DomainError::NotFound("供应商不存在".into()))?;
         let cur = decode_supplier_status(&row);
+        let cur_ver: i64 = row.try_get("version").unwrap_or(0);
         let next = if cur == 1 { 0_i64 } else { 1_i64 };
         let now = now_ms();
-        sqlx::query(
-            "UPDATE suppliers SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE suppliers SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next)
         .bind(now)
         .bind(id)
+        .bind(cur_ver)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("供应商已被其他用户修改，请刷新后重试".into()));
+        }
         self.get_supplier(id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换状态后读取失败".into()))

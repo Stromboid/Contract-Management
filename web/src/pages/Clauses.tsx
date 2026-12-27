@@ -102,15 +102,17 @@ export function Clauses() {
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
 
+  const [loadSeq] = useState(() => ({ current: 0 }));
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res: any = await templateApi.clauses(filterType ? { type: filterType } : undefined);
-      setClauses(res?.list || res || []);
+      if (seq === loadSeq.current) setClauses(res?.list || res || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [filterType]);
+  }, [filterType, loadSeq]);
 
   useEffect(() => {
     load();

@@ -51,14 +51,16 @@ export function FinalSettlements() {
   const [editItems, setEditItems] = useState<EditItem[]>([]);
   const [editReduce, setEditReduce] = useState<number>(0);
   const [saving, setSaving] = useState(false);
+  const [loadSeq] = useState(() => ({ current: 0 }));
 
   const load = async (contractId = filterContract) => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res: any = await finalSettlementApi.list({ contractId, pageSize: 200 });
-      setList(res?.list || []);
+      if (seq === loadSeq.current) setList(res?.list || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 

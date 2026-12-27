@@ -40,8 +40,11 @@ export function HistoryPanel({ projects, refreshKey }: HistoryPanelProps) {
   const [detail, setDetail] = useState<AiAnalyticsRecordDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [loadSeq] = useState(() => ({ current: 0 }));
+  const [detailSeq] = useState(() => ({ current: 0 }));
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res = await aiApi.analyticsHistory({
@@ -54,29 +57,32 @@ export function HistoryPanel({ projects, refreshKey }: HistoryPanelProps) {
         to: range?.[1]?.format('YYYY-MM-DD'),
         all: allUsers ? 1 : undefined,
       });
+      if (seq !== loadSeq.current) return;
       setList(res.list || []);
       setTotal(res.total || 0);
     } catch {
       // 拦截器已弹错
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [page, pageSize, keyword, has, projectId, range, allUsers]);
+  }, [page, pageSize, keyword, has, projectId, range, allUsers, loadSeq]);
 
   useEffect(() => {
     load();
   }, [load, refreshKey]);
 
   const openDetail = async (row: AiAnalyticsRecordSummary) => {
+    const seq = ++detailSeq.current;
     setDrawerOpen(true);
     setDetail(null);
     setDetailLoading(true);
     try {
-      setDetail(await aiApi.analyticsDetail(row.id));
+      const res = await aiApi.analyticsDetail(row.id);
+      if (seq === detailSeq.current) setDetail(res);
     } catch {
-      setDrawerOpen(false);
+      if (seq === detailSeq.current) setDrawerOpen(false);
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeq.current) setDetailLoading(false);
     }
   };
 

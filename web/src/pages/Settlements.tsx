@@ -762,13 +762,15 @@ function LedgerEditor({ contractOptions, seed }: { contractOptions: any[]; seed:
     }
   };
 
+  const canEdit = usePermission('settlement:edit');
+
   return (
     <EditorTabPage
       listPath={LEDGER_LIST_PATH}
       title={editing ? '编辑结算台账' : '新增结算台账'}
       saving={saving}
       dirty={dirty}
-      onSave={submit}
+      onSave={canEdit ? submit : undefined}
     >
       <Form form={form} layout="vertical" onValuesChange={() => setDirty(true)}>
         <Row gutter={16}>

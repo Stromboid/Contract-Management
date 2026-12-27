@@ -240,11 +240,11 @@ impl LocalStore {
         }
         if old.settlement_id.is_none() && (new_contract != old.contract_id || new_month != old.settle_month) {
             if let Some(ref cid) = new_contract {
-                let _ = self.b2_sync_ledger_by_contract(cid).await;
+                self.b2_sync_ledger_by_contract(cid).await?;
             }
             if old.contract_id.is_some() && old.contract_id != new_contract {
                 if let Some(ref ocid) = old.contract_id {
-                    let _ = self.b2_sync_ledger_by_contract(ocid).await;
+                    self.b2_sync_ledger_by_contract(ocid).await?;
                 }
             }
         }

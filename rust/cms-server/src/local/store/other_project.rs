@@ -308,14 +308,17 @@ impl LocalStore {
             }
         }
         let now = now_ms();
-        sqlx::query(
-            "UPDATE other_projects SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE other_projects SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("其他项目不存在".into()));
+        }
         Ok(true)
     }
 

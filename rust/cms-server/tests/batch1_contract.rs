@@ -2734,3 +2734,71 @@ async fn audit13_repayment_fk_and_deleted_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit14_offline_rbac_and_supplier_guards() {
+    let (app, store, dir, _admin_token) = setup_app().await;
+
+    // Create a read-only user who only has offline:view (no contract:edit)
+    let ro_role = store
+        .create_role(&json!({
+            "name": "OfflineViewer",
+            "code": "offline_viewer_14",
+            "permissionIds": ["perm-offline-view"]
+        }))
+        .await;
+    let role_id = if let Ok(r) = ro_role {
+        r.id
+    } else {
+        // Fallback: query permission id for offline:view
+        let pid: String = sqlx::query_scalar("SELECT id FROM permissions WHERE code = 'offline:view'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        store
+            .create_role(&json!({
+                "name": "OfflineViewer14",
+                "code": "offline_viewer_14b",
+                "permissionIds": [pid]
+            }))
+            .await
+            .unwrap()
+            .id
+    };
+    let u = store
+        .create_user(
+            &json!({
+                "username": "ro_offline_14",
+                "realName": "RO Offline 14",
+                "password": "Password123!",
+                "roleIds": [role_id]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .add_project_member("local-default-project", &u.id, "READONLY")
+        .await
+        .unwrap();
+    let ro_token = login_as(&app, "ro_offline_14", "Password123!").await;
+
+    // P1: offline:view user must NOT be able to mutate contracts via /api/offline/intents
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/offline/intents",
+        &ro_token,
+        Some("local-default-project"),
+        Some(json!([{
+            "entityType": "contracts",
+            "entityId": "c-any",
+            "op": "CREATE",
+            "payload": { "code": "CON-OFF-14", "name": "Bypass" }
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for offline RBAC bypass, got: {:?}", resp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

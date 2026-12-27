@@ -376,6 +376,21 @@ impl LocalStore {
         };
 
         let source_code = pick_s("sourceCode", existing.source_code);
+        if input.get("supplierId").is_some() {
+            if let Some(ref sid) = opt_str(input, &["supplierId"]) {
+                let ok: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+                )
+                .bind(sid)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+                if ok.is_none() {
+                    return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+                }
+            }
+        }
         let qty = pick_f("qty", existing.qty);
         let price = pick_f("price", existing.price);
         let in_use_qty = pick_f("inUseQty", existing.in_use_qty);

@@ -58,16 +58,18 @@ export function Dict() {
     setCurrentType((prev: any) => prev ?? (res.list?.length ? res.list[0] : prev));
   }, []);
 
+  const [itemsSeq] = useState(() => ({ current: 0 }));
   const loadItems = useCallback(async (typeCode: string) => {
     if (!typeCode) return;
+    const seq = ++itemsSeq.current;
     setLoading(true);
     try {
       const res: any = await dictApi.items({ typeCode, pageSize: 500 });
-      setItems(res || []);
+      if (seq === itemsSeq.current) setItems(res || []);
     } finally {
-      setLoading(false);
+      if (seq === itemsSeq.current) setLoading(false);
     }
-  }, []);
+  }, [itemsSeq]);
 
   useEffect(() => {
     loadTypes();

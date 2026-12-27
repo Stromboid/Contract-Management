@@ -516,6 +516,7 @@ impl LocalStore {
         };
 
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let res = sqlx::query(
             "UPDATE contracts SET code = ?, contract_code = ?, name = ?, type_code = ?, sub_type_code = ?, supplier_id = ?, sign_date = ?, amount = ?, contract_amount = ?, tax_rate_pct = ?, payment_method_code = ?, is_framework = ?, is_supplement = ?, supplement_type_code = ?, status = ?, template_id = ?, form_data = ?, material_description = ?, technical_clause_id = ?, quality_clause_id = ?, payment_clause_id = ?, acceptance_clause_id = ?, remark = ?, payment_mode = ?, task_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
@@ -547,7 +548,7 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(before.version)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
@@ -557,17 +558,10 @@ impl LocalStore {
             ));
         }
 
-        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
-            self.save_contract_ext_internal(id, ext_val, false).await?;
-        }
-        self.sync_pay_ratio(id).await?;
-        if input.get("taxRatePct").is_some() {
-            self.sync_draft_tax_from_contract(id).await?;
-        }
         if let Some(atts) = safe_atts {
             sqlx::query("DELETE FROM contract_attachments WHERE contract_id = ?")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             for (file_name, url, size) in atts {
@@ -581,10 +575,19 @@ impl LocalStore {
                 .bind(url)
                 .bind(size)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
+        }
+        tx.commit().await.map_err(db_err)?;
+
+        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
+            self.save_contract_ext_internal(id, ext_val, false).await?;
+        }
+        self.sync_pay_ratio(id).await?;
+        if input.get("taxRatePct").is_some() {
+            self.sync_draft_tax_from_contract(id).await?;
         }
 
         // Record change logs

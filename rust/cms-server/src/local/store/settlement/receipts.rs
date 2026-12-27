@@ -470,7 +470,7 @@ impl LocalStore {
                         .await
                         .map_err(db_err)?;
                 }
-                let _ = self.b2_sync_ledger_by_contract(&cid).await;
+                self.b2_sync_ledger_by_contract(&cid).await?;
             }
             created += 1;
             created_items.push(json!({
