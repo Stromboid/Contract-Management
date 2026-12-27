@@ -373,23 +373,23 @@ impl LocalStore {
         if task.stage <= report_idx {
             return Err(DomainError::BadRequest("成交报告尚未发布，无需退回".into()));
         }
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let non_draft: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM contracts WHERE task_id = ? AND deleted = 0 AND COALESCE(status,'DRAFT') <> 'DRAFT'",
         )
         .bind(task_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .unwrap_or(0);
+        .map_err(db_err)?;
         if non_draft > 0 {
             return Err(DomainError::BadRequest(
                 "已存在非草稿状态的关联合同，不可退回成交报告".into(),
             ));
         }
 
-        let now = now_ms();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let draft_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM contracts WHERE task_id = ? AND deleted = 0",
+            "SELECT id FROM contracts WHERE task_id = ? AND deleted = 0 AND COALESCE(status,'DRAFT') = 'DRAFT'",
         )
         .bind(task_id)
         .fetch_all(&mut *tx)
@@ -403,7 +403,7 @@ impl LocalStore {
                 .map_err(db_err)?;
         }
         sqlx::query(
-            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE task_id = ? AND deleted = 0",
+            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE task_id = ? AND deleted = 0 AND COALESCE(status,'DRAFT') = 'DRAFT'",
         )
         .bind(now)
         .bind(task_id)
@@ -418,15 +418,19 @@ impl LocalStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE procurement_tasks SET stage = ?, status = 'RESULT_EDITING', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE procurement_tasks SET stage = ?, status = 'RESULT_EDITING', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(report_idx)
         .bind(now)
         .bind(task_id)
+        .bind(task.version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购任务已被他人修改，请刷新后重试".into()));
+        }
         tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_task_detail(task_id).await
