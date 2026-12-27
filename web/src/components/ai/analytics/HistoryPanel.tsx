@@ -237,7 +237,14 @@ export function HistoryPanel({ projects, refreshKey }: HistoryPanelProps) {
             { value: 'workbook', label: '表格' },
           ]}
         />
-        <DatePicker.RangePicker format="YYYY-MM-DD" value={range} onChange={(v) => setRange(v as [Dayjs, Dayjs] | null)} />
+        <DatePicker.RangePicker
+          format="YYYY-MM-DD"
+          value={range}
+          onChange={(v) => {
+            setRange(v as [Dayjs, Dayjs] | null);
+            setPage(1);
+          }}
+        />
         {isSuperAdmin && (
           <Checkbox
             checked={allUsers}

@@ -2876,3 +2876,129 @@ async fn audit16_acquire_claim_requires_entity_write_permission() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit22_state_machine_and_amount_guards() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+    let pid = "local-default-project";
+    let sup = store
+        .create_supplier(&json!({ "name": "Audit22 Supplier", "category": "SUPPLIER", "projectId": pid }))
+        .await
+        .unwrap();
+    let c = store
+        .create_contract_full(
+            &json!({
+                "code": "HT-AUDIT22-01",
+                "name": "Audit22 Contract",
+                "typeCode": "MATERIAL",
+                "supplierId": sup.id,
+                "amount": 10000
+            }),
+            Some(pid),
+            Some("admin"),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // 1. APPROVING contract (exec_status still DRAFT) cannot be removed as draft
+    store
+        .set_contract_status(&c.id, "APPROVING", pid)
+        .await
+        .unwrap();
+    let err_rm = store
+        .remove_draft_contract(&c.id, "admin", Some(pid))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_rm, cms_domain::DomainError::BadRequest(_)),
+        "expected BadRequest deleting APPROVING contract: {:?}",
+        err_rm
+    );
+
+    // 2. create_settlement rejects invalid statusCode
+    let err_st = store
+        .create_settlement(
+            &json!({
+                "contractId": c.id,
+                "statusCode": "BOGUS_STATUS",
+                "settleDate": "2026-10-01"
+            }),
+            pid,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_st, cms_domain::DomainError::BadRequest(_)));
+
+    // 3. Create a CONFIRMED monthly settlement, generate final settlement, and reject negative reduceAmount
+    store
+        .create_settlement(
+            &json!({
+                "contractId": c.id,
+                "statusCode": "CONFIRMED",
+                "amount": 5000,
+                "settleDate": "2026-09-01"
+            }),
+            pid,
+        )
+        .await
+        .unwrap();
+    let fs_draft = store
+        .generate_final_settlement(&c.id, pid, None)
+        .await
+        .unwrap();
+    let err_neg = store
+        .update_final_settlement_items(
+            &fs_draft.id,
+            &json!({
+                "items": [{ "month": "2026-10", "amount": 5000 }],
+                "reduceAmount": -100,
+                "version": fs_draft.version
+            }),
+            pid,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_neg, cms_domain::DomainError::BadRequest(_)));
+
+    // 4. Mark contract SIGNED and final settlement SETTLED -> blocks non-DRAFT settlement & reject_contract_to_draft
+    sqlx::query("UPDATE contracts SET status = 'SIGNED' WHERE id = ?")
+        .bind(&c.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE final_settlements SET status_code = 'SETTLED' WHERE id = ?")
+        .bind(&fs_draft.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    let err_settle = store
+        .create_settlement(
+            &json!({
+                "contractId": c.id,
+                "statusCode": "CONFIRMED",
+                "settleDate": "2026-10-01"
+            }),
+            pid,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_settle, cms_domain::DomainError::BadRequest(_)));
+
+    let err_rej = store
+        .reject_contract_to_draft(&c.id, pid)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_rej, cms_domain::DomainError::BadRequest(_)));
+
+    // 5. create_profit_loss runs atomically in transaction
+    let pl = store
+        .create_profit_loss(pid, Some("admin"), &json!({ "period": "2026-10" }))
+        .await
+        .unwrap();
+    assert_eq!(pl["period"].as_str(), Some("2026-10"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

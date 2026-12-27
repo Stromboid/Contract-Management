@@ -1170,20 +1170,6 @@ impl LocalStore {
         Ok(())
     }
 
-    async fn build_profit_loss_snapshot_rows(
-        &self,
-        profit_loss_id: &str,
-        project_id: &str,
-        period: &str,
-        prev_manual: &HashMap<(String, String, String, String), (String, Option<f64>, String)>,
-    ) -> DomainResult<()> {
-        let rows = self
-            .compute_profit_loss_snapshot_rows(project_id, period, prev_manual)
-            .await?;
-        let mut conn = self.pool.acquire().await.map_err(db_err)?;
-        Self::insert_profit_loss_snapshot_rows_conn(&mut conn, profit_loss_id, &rows, now_ms()).await
-    }
-
     pub async fn create_profit_loss(
         &self,
         project_id: &str,
@@ -1215,6 +1201,12 @@ impl LocalStore {
         let six_savings = num_from_val(input.get("sixSavingsAmount")).map(|x| calc_round2(Some(x)));
         let total_deduct = num_from_val(input.get("totalDeductAmount")).map(|x| calc_round2(Some(x)));
 
+        let empty_manual = HashMap::new();
+        let rows = self
+            .compute_profit_loss_snapshot_rows(project_id, &period, &empty_manual)
+            .await?;
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO monthly_profit_losses (
                 id, project_id, period, six_savings_amount, total_deduct_amount, remark,
@@ -1230,13 +1222,12 @@ impl LocalStore {
         .bind(user_id)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        let empty_manual = HashMap::new();
-        self.build_profit_loss_snapshot_rows(&id, project_id, &period, &empty_manual)
-            .await?;
+        Self::insert_profit_loss_snapshot_rows_conn(&mut tx, &id, &rows, now).await?;
+        tx.commit().await.map_err(db_err)?;
 
         self.get_profit_loss_detail(project_id, &id)
             .await?

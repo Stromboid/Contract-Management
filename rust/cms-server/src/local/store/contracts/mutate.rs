@@ -857,6 +857,18 @@ impl LocalStore {
             return Err(DomainError::NotFound("合同不存在".into()));
         }
         self.assert_contract_writable(Some(id), "驳回合同").await?;
+        let settled: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM final_settlements WHERE contract_id = ? AND status_code = 'SETTLED' AND deleted = 0 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if settled.is_some() {
+            return Err(DomainError::BadRequest(
+                "合同已完成总结算，不可驳回；如需调整请先作废总结算单".into(),
+            ));
+        }
         let st = c.status.as_deref().unwrap_or("");
         if st != "APPROVING" && st != "SIGNED" {
             return Err(DomainError::BadRequest(
@@ -900,6 +912,13 @@ impl LocalStore {
         }
         if c.created_by.as_deref() != Some(user_id) {
             return Err(DomainError::BadRequest("只能删除本人创建的草稿".into()));
+        }
+        if let Some(st) = c.status.as_deref() {
+            if !st.is_empty() && st != "DRAFT" {
+                return Err(DomainError::BadRequest(
+                    "该合同已提交，不能作为草稿删除".into(),
+                ));
+            }
         }
         if let Some(es) = c.exec_status.as_deref() {
             if !es.is_empty() && es != "DRAFT" {

@@ -28,10 +28,12 @@ http.interceptors.response.use(
       if (body.code === API_CODE.OK) return body.data;
       message.error(body.message || '请求失败');
       if (body.code === API_CODE.UNAUTHORIZED) {
-        // 走完整的登出清理（菜单缓存/标签属于上一个会话），而不是只删 token——
-        // 否则「登录已失效 → 重新登录」后残留的标签/菜单与失效项目 id 会引发一连串报错。
-        useAuthStore.getState().logout();
-        setTimeout(() => (window.location.href = '/login'), 500);
+        if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+          // 走完整的登出清理（菜单缓存/标签属于上一个会话），而不是只删 token——
+          // 否则「登录已失效 → 重新登录」后残留的标签/菜单与失效项目 id 会引发一连串报错。
+          useAuthStore.getState().logout();
+          setTimeout(() => (window.location.href = '/login'), 500);
+        }
       }
       return Promise.reject(new Error(body.message || '请求失败'));
     }
@@ -56,9 +58,11 @@ http.interceptors.response.use(
     // 走完整的 store.logout()：清 token/项目 id/菜单缓存/标签，再跳登录页。
     const bizCode: unknown = body && typeof body === 'object' && 'code' in body ? (body as any).code : undefined;
     if (status === 401 || bizCode === API_CODE.UNAUTHORIZED) {
-      useAuthStore.getState().logout();
       message.error(typeof msg === 'string' ? msg : '登录已失效，请重新登录');
-      setTimeout(() => (window.location.href = '/login'), 500);
+      if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+        useAuthStore.getState().logout();
+        setTimeout(() => (window.location.href = '/login'), 500);
+      }
       return Promise.reject(new Error('登录已失效'));
     }
     // 当前项目已被删除 / 重建 / 无权访问：自动刷新项目列表并归位到第一个可用项目，

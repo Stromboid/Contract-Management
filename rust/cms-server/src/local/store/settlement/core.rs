@@ -368,6 +368,12 @@ impl LocalStore {
         let status_code = opt_str(data, "statusCode")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "DRAFT".into());
+        if !SETTLEMENT_STATUS_CHAIN.contains(&status_code.as_str()) {
+            return Err(DomainError::BadRequest(format!(
+                "非法结算单状态：{}",
+                status_code
+            )));
+        }
         let contract_id = opt_str(data, "contractId").filter(|s| !s.is_empty());
         self.assert_contract_writable(contract_id.as_deref(), "新增结算单")
             .await?;
@@ -382,6 +388,20 @@ impl LocalStore {
             .map_err(db_err)?;
             if exists.is_none() {
                 return Err(DomainError::BadRequest("合同不存在或不属于当前项目".into()));
+            }
+            if status_code != "DRAFT" {
+                let settled: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM final_settlements WHERE contract_id = ? AND status_code = 'SETTLED' AND deleted = 0 LIMIT 1",
+                )
+                .bind(cid)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+                if settled.is_some() {
+                    return Err(DomainError::BadRequest(
+                        "合同已完成总结算，月度结算不可再提交；如需调整请先作废总结算单".into(),
+                    ));
+                }
             }
         }
         let settle_date = normalize_date_str(data.get("settleDate"));

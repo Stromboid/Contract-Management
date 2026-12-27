@@ -473,6 +473,9 @@ impl LocalStore {
                 cms_calc::calc_round2(Some(r))
             }
         };
+        if reduce_amount < 0.0 {
+            return Err(DomainError::BadRequest("审减金额不能为负数".into()));
+        }
         if total_amount > 0.0 && reduce_amount > total_amount {
             return Err(DomainError::BadRequest(format!(
                 "审减金额（{:.2}）不能大于合计金额（{:.2}）",
