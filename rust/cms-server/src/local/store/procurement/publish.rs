@@ -550,21 +550,22 @@ impl LocalStore {
             "FRAMEWORK_EXPLAIN" => Some("framework_explanations"),
             _ => None,
         };
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         if let Some(tbl) = table {
             let exists: i64 = sqlx::query_scalar(&format!(
                 "SELECT COUNT(*) FROM {} WHERE task_id = ? AND deleted = 0",
                 tbl
             ))
             .bind(task_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
-            .unwrap_or(0);
+            .map_err(db_err)?;
             if exists == 0 {
                 return Err(DomainError::NotFound("该模块尚未填写内容".into()));
             }
             sqlx::query(&format!("DELETE FROM {} WHERE task_id = ?", tbl))
                 .bind(task_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
@@ -577,9 +578,10 @@ impl LocalStore {
         .bind(next_status)
         .bind(now_ms())
         .bind(task_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_task_detail(task_id).await
     }

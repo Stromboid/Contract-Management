@@ -1053,7 +1053,7 @@ impl LocalStore {
         tx.commit().await.map_err(db_err)?;
 
         self.sync_asset_ledger_for_receipt(&id).await?;
-        let _ = self.push_receipt_to_daily_report(&id).await;
+        self.push_receipt_to_daily_report(&id).await?;
 
         self.get_receipt_order(&id, Some(project_id))
             .await?

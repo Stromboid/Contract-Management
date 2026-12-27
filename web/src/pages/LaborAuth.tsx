@@ -11,6 +11,7 @@ import { fileApi } from '@/api/auth';
 import { safeHref, sanitizePrintHtml } from '@/utils/sanitizeHtml';
 import { useTable } from '@/hooks/useTable';
 import { useEditorTab, useTabRefresh } from '@/hooks/useTabs';
+import { usePermission } from '@/hooks/usePermission';
 import { useContainerWidth } from '@/hooks/useContainerWidth';
 import { EditorTabPage } from '@/components/editor/EditorTabPage';
 import { Can } from '@/components/Can';
@@ -311,13 +312,21 @@ function LaborAuthList() {
   };
 
   /** 上传签字盖章版 + 签字截图 → 已完成（关页签，列表经 useTabRefresh 自动刷新） */
+  const [completing, setCompleting] = useState(false);
+  const canEdit = usePermission('labor:edit');
   const completeFlow = async () => {
+    if (completing) return;
     if (!editingId) return message.warning('请先导出 PDF 并保存到分包授权台账');
     if (!signedAuthFile) return message.warning('请上传签字盖章版委托书');
     if (!signatureScreenshot) return message.warning('请上传委托书签字部分截图');
-    await laborApi.complete(editingId, { signedAuthFile, signatureScreenshot });
-    message.success('已完成，分包授权台账已更新');
-    editorTab.closeEditor();
+    setCompleting(true);
+    try {
+      await laborApi.complete(editingId, { signedAuthFile, signatureScreenshot });
+      message.success('已完成，分包授权台账已更新');
+      editorTab.closeEditor();
+    } finally {
+      setCompleting(false);
+    }
   };
 
   const saveOnly = async () => {
@@ -353,7 +362,7 @@ function LaborAuthList() {
       title={editingId ? '编辑授权委托书' : '新增分包材料员授权委托书'}
       saving={saving}
       dirty={dirty}
-      onSave={saveOnly}
+      onSave={canEdit ? saveOnly : undefined}
       saveText="保存"
     >
       <Alert
@@ -467,11 +476,11 @@ function LaborAuthList() {
 
       {/* 操作区：保存 / 预览并导出 PDF / 上传盖章件并完成 */}
       <Space wrap style={{ marginTop: 12 }}>
-        <Button icon={<SaveOutlined />} loading={saving} onClick={saveOnly}>保存</Button>
+        {canEdit && <Button icon={<SaveOutlined />} loading={saving} onClick={saveOnly}>保存</Button>}
         <Button type="primary" icon={<FilePdfOutlined />} onClick={() => openPreview(editingId)}>
           预览并导出 PDF
         </Button>
-        <Button onClick={completeFlow}>上传盖章件并完成</Button>
+        {canEdit && <Button loading={completing} onClick={completeFlow}>上传盖章件并完成</Button>}
       </Space>
 
       <LetterPreviewModal

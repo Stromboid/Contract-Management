@@ -174,15 +174,19 @@ export function ProcurementTemplates() {
     reload();
   };
 
+  const [versionSeq] = useState(() => ({ current: 0 }));
   const openVersions = async (row: ProcurementTemplateRow) => {
+    const seq = ++versionSeq.current;
     setVersionRow(row);
     setVersions([]);
     setVersionLoading(true);
     try {
       const res: any = await procurementApi.versions(row.id);
-      setVersions(Array.isArray(res) ? res : res?.list || []);
+      if (seq === versionSeq.current) {
+        setVersions(Array.isArray(res) ? res : res?.list || []);
+      }
     } finally {
-      setVersionLoading(false);
+      if (seq === versionSeq.current) setVersionLoading(false);
     }
   };
 

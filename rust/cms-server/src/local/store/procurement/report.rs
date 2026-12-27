@@ -119,6 +119,7 @@ impl LocalStore {
         let open_time = parse_date_ms(input.get("openTime"))?;
         let dump = |k: &str| input.get(k).and_then(|v| serde_json::to_string(v).ok());
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO procurement_result_reports (
                 id, project_id, task_id, unit_count, open_time, open_place, review_members,
@@ -155,13 +156,13 @@ impl LocalStore {
         .bind(dump("candidates"))
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
         // Sync suppliers JSON into procurement_bidders if provided
         if let Some(sups) = input.get("suppliers").and_then(|v| v.as_array()) {
-            self.sync_bidders_from_suppliers(&task.project_id, task_id, sups)
+            Self::sync_bidders_from_suppliers_conn(&mut *tx, &task.project_id, task_id, sups)
                 .await?;
         }
         // Sync candidates (WON + finalPreTaxTotal) into procurement_bidders
@@ -177,7 +178,7 @@ impl LocalStore {
             }
             let bidders = sqlx::query("SELECT id, bidder_name, status, passed_first FROM procurement_bidders WHERE task_id = ? AND deleted = 0")
                 .bind(task_id)
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(db_err)?;
             for b in bidders {
@@ -190,7 +191,7 @@ impl LocalStore {
                         .bind(*price_opt)
                         .bind(now)
                         .bind(&bid)
-                        .execute(&self.pool)
+                        .execute(&mut *tx)
                         .await
                         .map_err(db_err)?;
                 } else if cur_st.as_deref() == Some("WON") {
@@ -199,12 +200,13 @@ impl LocalStore {
                         .bind(not_won)
                         .bind(now)
                         .bind(&bid)
-                        .execute(&self.pool)
+                        .execute(&mut *tx)
                         .await
                         .map_err(db_err)?;
                 }
             }
         }
+        tx.commit().await.map_err(db_err)?;
 
         let row = sqlx::query("SELECT * FROM procurement_result_reports WHERE task_id = ? AND deleted = 0")
             .bind(task_id)
@@ -215,8 +217,8 @@ impl LocalStore {
         Ok(serde_json::to_value(row_to_result_report(&row)).unwrap_or(Value::Null))
     }
 
-    pub(super) async fn sync_bidders_from_suppliers(
-        &self,
+    pub(super) async fn sync_bidders_from_suppliers_conn(
+        conn: &mut sqlx::SqliteConnection,
         project_id: &str,
         task_id: &str,
         sups: &[Value],
@@ -230,7 +232,7 @@ impl LocalStore {
                 "SELECT id FROM suppliers WHERE name = ? AND deleted = 0 LIMIT 1",
             )
             .bind(&name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .ok()
             .flatten();
@@ -272,7 +274,7 @@ impl LocalStore {
             .bind(status)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(db_err)?;
         }

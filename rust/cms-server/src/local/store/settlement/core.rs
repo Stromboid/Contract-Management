@@ -476,7 +476,7 @@ impl LocalStore {
         tx.commit().await.map_err(db_err)?;
 
         if let Some(ref cid) = contract_id {
-            let _ = self.b2_link_orphans_for_contract(cid).await;
+            self.b2_link_orphans_for_contract(cid).await?;
             self.b2_sync_ledger_by_contract(cid).await?;
         }
 
@@ -716,7 +716,7 @@ impl LocalStore {
             affected.insert(c);
         }
         for cid in affected {
-            let _ = self.b2_link_orphans_for_contract(&cid).await;
+            self.b2_link_orphans_for_contract(&cid).await?;
             self.b2_sync_ledger_by_contract(&cid).await?;
         }
 
@@ -775,7 +775,7 @@ impl LocalStore {
             ));
         }
         if let Some(ref cid) = before.contract_id {
-            let _ = self.b2_link_orphans_for_contract(cid).await;
+            self.b2_link_orphans_for_contract(cid).await?;
             self.b2_sync_ledger_by_contract(cid).await?;
         }
         self.get_settlement(id, Some(project_id))

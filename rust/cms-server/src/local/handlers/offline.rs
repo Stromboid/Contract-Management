@@ -233,7 +233,7 @@ pub async fn resolve_conflict(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad_request("缺少裁决 decision", rid.clone()))?;
-    if !decision.eq_ignore_ascii_case("ACCEPT_SERVER") {
+    if !decision.eq_ignore_ascii_case("TAKE_THEIRS") {
         let conflict = state
             .store
             .get_conflict(&pid, &id)

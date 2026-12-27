@@ -2802,3 +2802,27 @@ async fn audit14_offline_rbac_and_supplier_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit15_offline_supplier_create_no_deadlock() {
+    let (app, _store, dir, admin_token) = setup_app().await;
+
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/offline/intents",
+        &admin_token,
+        Some("local-default-project"),
+        Some(json!([{
+            "idempotencyKey": "k-audit15-sup",
+            "entityType": "suppliers",
+            "entityId": "sup-offline-15",
+            "op": "CREATE",
+            "payload": { "name": "Offline Supplier 15" }
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "offline supplier CREATE should not deadlock: {:?}", resp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -430,7 +430,17 @@ impl LocalStore {
                 "CREATE" => {
                     let name = opt_str(payload, &["name"])
                         .ok_or_else(|| DomainError::BadRequest("供应商名称不能为空".into()))?;
-                    let scope_pid = if self.supplier_share_scope().await == "PROJECT" {
+                    let scope: Option<String> = sqlx::query_scalar(
+                        "SELECT param_value FROM sys_params WHERE param_key = 'supplier.share.scope' LIMIT 1",
+                    )
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(db_err)?;
+                    let scope_pid = if scope
+                        .as_deref()
+                        .map(|s| s.trim().eq_ignore_ascii_case("PROJECT"))
+                        .unwrap_or(false)
+                    {
                         Some(project_id)
                     } else {
                         None

@@ -39,8 +39,10 @@ export function DocTemplates() {
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [categories, setCategories] = useState<DictOption[]>([]);
+  const [listSeq] = useState(() => ({ current: 0 }));
 
   const fetchList = async () => {
+    const seq = ++listSeq.current;
     const v = filterForm.getFieldsValue();
     setLoading(true);
     try {
@@ -49,9 +51,11 @@ export function DocTemplates() {
         categoryCode: v.categoryCode || undefined,
         status: v.status ?? undefined,
       });
-      setList(Array.isArray(res) ? res : res?.list || []);
+      if (seq === listSeq.current) {
+        setList(Array.isArray(res) ? res : res?.list || []);
+      }
     } finally {
-      setLoading(false);
+      if (seq === listSeq.current) setLoading(false);
     }
   };
 
