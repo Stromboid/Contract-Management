@@ -26,6 +26,7 @@ function UsersTab() {
   const { loading, list, pagination, reload } = useTable<any>((p) => systemApi.users(p));
   const [roles, setRoles] = useState<any[]>([]);
   const [modal, setModal] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [pwdModal, setPwdModal] = useState(false);
   const [pwdUser, setPwdUser] = useState<any>(null);
@@ -60,15 +61,21 @@ function UsersTab() {
   };
 
   const submit = async () => {
+    if (saving) return;
     const values: any = await form.validateFields();
     // 服务端写入字段是 roleIds（updateUser 在事务里整体替换 userRole）；roles 只是本页 SELECT 的字段名
     const { roles, ...rest } = values;
     const payload = { ...rest, roleIds: roles || [] };
-    if (editing) await systemApi.updateUser(editing.id, payload);
-    else await systemApi.createUser(payload);
-    message.success('保存成功');
-    setModal(false);
-    reload();
+    setSaving(true);
+    try {
+      if (editing) await systemApi.updateUser(editing.id, payload);
+      else await systemApi.createUser(payload);
+      message.success('保存成功');
+      setModal(false);
+      reload();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const openReset = (row: any) => {
@@ -78,9 +85,15 @@ function UsersTab() {
   };
 
   const submitReset = async () => {
-    await systemApi.resetPassword(pwdUser.id, pwd);
-    message.success('密码已重置');
-    setPwdModal(false);
+    if (saving) return;
+    setSaving(true);
+    try {
+      await systemApi.resetPassword(pwdUser.id, pwd);
+      message.success('密码已重置');
+      setPwdModal(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -128,7 +141,7 @@ function UsersTab() {
         ]}
       />
 
-      <Modal title={editing ? '编辑用户' : '新增用户'} open={modal} onOk={submit} onCancel={() => setModal(false)} width={640} destroyOnHidden>
+      <Modal title={editing ? '编辑用户' : '新增用户'} open={modal} onOk={submit} confirmLoading={saving} onCancel={() => setModal(false)} width={640} destroyOnHidden>
         <Form form={form} layout="vertical">
           <Form.Item name="username" label="用户名" rules={[{ required: true }]}>
             <Input disabled={!!editing} />
@@ -168,6 +181,7 @@ function UsersTab() {
         title={`重置密码 - ${pwdUser?.realName || pwdUser?.username}`}
         open={pwdModal}
         onOk={submitReset}
+        confirmLoading={saving}
         onCancel={() => setPwdModal(false)}
         okText="确认重置"
         // 与服务端口令口径一致（≥ 8 位 + 字母与数字）：不合格时直接置灰，不让用户吃一个 400
@@ -188,6 +202,7 @@ function RolesTab() {
   const [permissions, setPermissions] = useState<any[]>([]);
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<any>(null);
+  const [saving, setSaving] = useState(false);
   const [form] = Form.useForm();
   const [checkedKeys, setCheckedKeys] = useState<any[]>([]);
 
@@ -228,6 +243,7 @@ function RolesTab() {
   };
 
   const submit = async () => {
+    if (saving) return;
     const values: any = await form.validateFields();
     /**
      * 树的分组节点 key 是**模块编码**（如 `contract`），只有叶子才是权限 id。
@@ -239,11 +255,16 @@ function RolesTab() {
     );
     const permissionIds = (checkedKeys as any[]).map((k) => String(k)).filter((k) => validIds.has(k));
     const payload = { ...values, permissionIds };
-    if (editing) await systemApi.updateRole(editing.id, payload);
-    else await systemApi.createRole(payload);
-    message.success('保存成功');
-    setModal(false);
-    load();
+    setSaving(true);
+    try {
+      if (editing) await systemApi.updateRole(editing.id, payload);
+      else await systemApi.createRole(payload);
+      message.success('保存成功');
+      setModal(false);
+      load();
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -278,7 +299,7 @@ function RolesTab() {
           },
         ]}
       />
-      <Modal title={editing ? '编辑角色' : '新增角色'} open={modal} onOk={submit} onCancel={() => setModal(false)} width={560} destroyOnHidden>
+      <Modal title={editing ? '编辑角色' : '新增角色'} open={modal} onOk={submit} confirmLoading={saving} onCancel={() => setModal(false)} width={560} destroyOnHidden>
         <Form form={form} layout="vertical">
           <Form.Item name="code" label="角色编码" rules={[{ required: true }]}><Input disabled={!!editing} /></Form.Item>
           <Form.Item name="name" label="名称" rules={[{ required: true }]}><Input /></Form.Item>
@@ -383,6 +404,7 @@ function MappingEditor({ value, onChange }: { value: string; onChange: (v: strin
 
 function ParamsTab() {
   const [params, setParams] = useState<any[]>([]);
+  const [saving, setSaving] = useState(false);
   const [groupKeyword, setGroupKeyword] = useState('');
   const [currentGroup, setCurrentGroup] = useState<string | null>(null);
 
@@ -412,9 +434,15 @@ function ParamsTab() {
     setParams((ps) => ps.map((p) => (p.key === key ? { ...p, value: v } : p)));
 
   const save = async () => {
-    await systemApi.saveParams(params.map((p) => ({ key: p.key, value: p.value })));
-    message.success('参数已保存');
-    load();
+    if (saving) return;
+    setSaving(true);
+    try {
+      await systemApi.saveParams(params.map((p) => ({ key: p.key, value: p.value })));
+      message.success('参数已保存');
+      load();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const currentLabel = GROUP_LABELS[currentGroup || ''] || currentGroup || '';
@@ -463,7 +491,7 @@ function ParamsTab() {
           extra={
             <Space>
               <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
-              <Button type="primary" onClick={save}>保存</Button>
+              <Button type="primary" loading={saving} onClick={save}>保存</Button>
             </Space>
           }
         >

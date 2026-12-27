@@ -2506,3 +2506,70 @@ async fn audit9_local_archived_contract_blocks_settlement_ledger_reassign() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit10_create_doc_template_ignores_cross_project_body_project_id() {
+    let (app, store, dir, admin_token) = setup_app().await;
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Proj 10", "code": "PRJ-O10" }))
+        .await
+        .unwrap();
+
+    let cat_code: String = sqlx::query_scalar(
+        "SELECT item_code FROM dict_items WHERE type_code = 'doc_template_category' AND deleted = 0 LIMIT 1",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .unwrap();
+
+    let xlsx_bytes = cms_server::local::ooxml::write_xlsx("Sheet1", &["A"], &[vec!["1".into()]]).unwrap();
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/files/upload")
+                .header("authorization", format!("Bearer {}", admin_token))
+                .header("x-project-id", "local-default-project")
+                .header("content-type", "multipart/form-data; boundary=b1doctpl")
+                .body(Body::from(multipart_file_body("b1doctpl", "tpl.xlsx", &xlsx_bytes)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_json = body_json(up_resp).await;
+    let file_url = up_json["data"][0]["key"]
+        .as_str()
+        .or_else(|| up_json["data"][0]["url"].as_str())
+        .unwrap()
+        .to_string();
+
+    let body = json!({
+        "name": "Scoped Doc Tpl",
+        "categoryCode": cat_code,
+        "fileUrl": file_url,
+        "fileName": "tpl.xlsx",
+        "projectId": other_proj.id
+    });
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/doc-templates",
+        &admin_token,
+        Some("local-default-project"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "doc-template create failed: {:?}", resp);
+    let created_id = resp["data"]["id"].as_str().unwrap().to_string();
+    let stored_pid: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM contract_templates WHERE id = ?")
+            .bind(&created_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_ne!(stored_pid.as_deref(), Some(other_proj.id.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

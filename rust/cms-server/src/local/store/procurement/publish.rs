@@ -207,6 +207,12 @@ impl LocalStore {
             chain[next_stage as usize].2
         };
 
+        let framework_fe = if is_final_stage && task.task_type == "FRAMEWORK" {
+            Some(self.get_framework_explanation(&task.id).await?)
+        } else {
+            None
+        };
+
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         match stage_key {
             "FRAMEWORK_EXPLAIN" => {
@@ -251,20 +257,21 @@ impl LocalStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::Conflict("采购任务状态已被他人修改，请刷新后重试".into()));
         }
-        tx.commit().await.map_err(db_err)?;
 
         if is_final_stage {
             let existing_cnt: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM contracts WHERE task_id = ? AND deleted = 0",
             )
             .bind(task_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
             if existing_cnt == 0 {
-                self.auto_create_draft_contracts_for_task(&task).await?;
+                self.auto_create_draft_contracts_for_task_conn(&mut tx, &task, framework_fe.as_ref())
+                    .await?;
             }
         }
+        tx.commit().await.map_err(db_err)?;
 
         if task.task_type == "FRAMEWORK" && stage_key == "PRICE_COMPARE" {
             let fe_rows: Option<String> = sqlx::query_scalar(
@@ -284,16 +291,21 @@ impl LocalStore {
         self.get_procurement_task_detail(task_id).await
     }
 
-    pub(super) async fn auto_create_draft_contracts_for_task(&self, task: &ProcurementTask) -> DomainResult<()> {
+    async fn auto_create_draft_contracts_for_task_conn(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        task: &ProcurementTask,
+        framework_fe: Option<&Value>,
+    ) -> DomainResult<()> {
         let mut units: Vec<(Option<String>, Option<String>, Option<f64>)> = Vec::new();
         if task.task_type == "SINGLE" {
             let rows = sqlx::query(
                 "SELECT * FROM procurement_bidders WHERE task_id = ? AND status = 'WON' AND deleted = 0 ORDER BY seq ASC",
             )
             .bind(&task.id)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
-            .unwrap_or_default();
+            .map_err(db_err)?;
             for r in rows {
                 let b = row_to_bidder(&r);
                 let amt = b.final_pre_tax_total.or_else(|| {
@@ -306,14 +318,15 @@ impl LocalStore {
                 units.push((Some(b.bidder_name), b.supplier_id, amt));
             }
         } else if task.task_type == "FRAMEWORK" {
-            let fe = self.get_framework_explanation(&task.id).await?;
-            let fe_data = fe.get("data").unwrap_or(&fe);
-            if let Some(arr) = fe_data.get("referenceSuppliers").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let sname = opt_str(item, &["supplier", "name"]);
-                    let amt = num_from_val(item.get("amount"));
-                    if sname.is_some() {
-                        units.push((sname, None, amt));
+            if let Some(fe) = framework_fe {
+                let fe_data = fe.get("data").unwrap_or(fe);
+                if let Some(arr) = fe_data.get("referenceSuppliers").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let sname = opt_str(item, &["supplier", "name"]);
+                        let amt = num_from_val(item.get("amount"));
+                        if sname.is_some() {
+                            units.push((sname, None, amt));
+                        }
                     }
                 }
             }
@@ -340,9 +353,9 @@ impl LocalStore {
             "SELECT id, name FROM contract_templates WHERE status = 1 AND deleted = 0 AND name LIKE ? ORDER BY created_at ASC",
         )
         .bind(format!("%{}%", type_name))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default();
+        .map_err(db_err)?;
         let want_exec = type_code.ends_with("_EXEC");
         let mut template_id: Option<String> = tpl_rows
             .iter()
@@ -357,10 +370,9 @@ impl LocalStore {
                 "SELECT id FROM contract_templates WHERE category_code = ? AND status = 1 AND deleted = 0 ORDER BY version DESC LIMIT 1",
             )
             .bind(type_code)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
-            .ok()
-            .flatten();
+            .map_err(db_err)?;
         }
         let is_framework = if task.task_type == "FRAMEWORK" { "Y" } else { "N" };
         let form_data = serde_json::to_string(&json!({
@@ -373,9 +385,9 @@ impl LocalStore {
             "SELECT material_base_id, unit, qty, plan_price, sort_order FROM procurement_total_items WHERE task_id = ? AND deleted = 0 ORDER BY sort_order ASC",
         )
         .bind(&task.id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default();
+        .map_err(db_err)?;
 
         for (idx, (unit_name, sup_id, amt)) in units.into_iter().enumerate() {
             let cid = Uuid::new_v4().simple().to_string();
@@ -411,7 +423,7 @@ impl LocalStore {
             .bind(&task.acceptance_clause_id)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(db_err)?;
 
@@ -437,7 +449,7 @@ impl LocalStore {
                 .bind(sort_order)
                 .bind(now)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *conn)
                 .await
                 .map_err(db_err)?;
             }

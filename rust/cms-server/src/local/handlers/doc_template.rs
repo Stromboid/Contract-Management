@@ -144,8 +144,10 @@ pub async fn create_doc_template(
     )
     .await?;
     if let Some(obj) = body.as_object_mut() {
-        obj.entry("projectId".to_string())
-            .or_insert_with(|| pid.map(Value::String).unwrap_or(Value::Null));
+        obj.insert(
+            "projectId".to_string(),
+            pid.map(Value::String).unwrap_or(Value::Null),
+        );
     }
     let created = state
         .store

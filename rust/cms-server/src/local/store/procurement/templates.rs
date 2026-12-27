@@ -278,6 +278,7 @@ impl LocalStore {
             }
         }
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let vid = Uuid::new_v4().simple().to_string();
         sqlx::query(
             "INSERT INTO procurement_template_versions (id, template_id, template_name, content, variables, tags, version, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -291,12 +292,12 @@ impl LocalStore {
         .bind(ex.version)
         .bind(user_id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        sqlx::query(
-            "UPDATE procurement_templates SET module_type = ?, template_name = ?, content = ?, variables = ?, tags = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE procurement_templates SET module_type = ?, template_name = ?, content = ?, variables = ?, tags = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(&module_type)
         .bind(&template_name)
@@ -306,9 +307,14 @@ impl LocalStore {
         .bind(status)
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .bind(ex.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购模板已被他人修改，请刷新后重试".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_template(id)
             .await?
@@ -361,6 +367,7 @@ impl LocalStore {
 
         let now = now_ms();
         let snap_id = Uuid::new_v4().simple().to_string();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO procurement_template_versions (id, template_id, template_name, content, variables, tags, version, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -373,12 +380,12 @@ impl LocalStore {
         .bind(cur.version)
         .bind(user_id)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        sqlx::query(
-            "UPDATE procurement_templates SET template_name = ?, content = ?, variables = ?, tags = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE procurement_templates SET template_name = ?, content = ?, variables = ?, tags = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(&ver.template_name)
         .bind(&ver.content)
@@ -386,9 +393,14 @@ impl LocalStore {
         .bind(&ver.tags)
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .bind(cur.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购模板已被他人修改，请刷新后重试".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_template(id)
             .await?
@@ -400,20 +412,22 @@ impl LocalStore {
             .get_procurement_template(id)
             .await?
             .ok_or_else(|| DomainError::NotFound("采购模板不存在".into()))?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM procurement_template_versions WHERE template_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let now = now_ms();
         sqlx::query(
-            "UPDATE procurement_templates SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            "UPDATE procurement_templates SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
 

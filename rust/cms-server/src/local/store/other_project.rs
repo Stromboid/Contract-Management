@@ -261,15 +261,19 @@ impl LocalStore {
             .ok_or_else(|| DomainError::NotFound("其他项目不存在".into()))?;
         let next = if existing.status == 1 { 0 } else { 1 };
         let now = now_ms();
-        sqlx::query(
-            "UPDATE other_projects SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE other_projects SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("其他项目已被他人修改，请刷新后重试".into()));
+        }
         self.get_other_project(id, project_id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换其他项目状态后读取失败".into()))

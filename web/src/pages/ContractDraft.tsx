@@ -226,15 +226,16 @@ export function ContractDraft() {
 
   // ==================== 预览确认（需求 2.4 / 需求修正3：发布前必须预览） ====================
   const handlePreview = async () => {
-    const ok = await saveBasic(true);
-    if (!ok) return;
-    const templateId = basicForm.getFieldValue('templateId');
-    if (!templateId) {
-      message.warning('请先在基础信息中选择合同模板');
-      return;
-    }
+    if (saving || previewLoading) return;
     setPreviewLoading(true);
     try {
+      const ok = await saveBasic(true);
+      if (!ok) return;
+      const templateId = basicForm.getFieldValue('templateId');
+      if (!templateId) {
+        message.warning('请先在基础信息中选择合同模板');
+        return;
+      }
       const res: any = await templateApi.generate({ templateId, contractId: editing.id });
       setPreview({ templateName: res?.templateName || '合同预览', html: highlightPlaceholders(res?.html || '') });
       setPreviewOpen(true);
@@ -465,7 +466,7 @@ export function ContractDraft() {
           dirty={dirty}
           footerLeft={
             <Space wrap size={8}>
-              <Button icon={<EyeOutlined />} loading={previewLoading} onClick={handlePreview}>
+              <Button icon={<EyeOutlined />} loading={previewLoading || saving} onClick={handlePreview}>
                 预览合同
               </Button>
             </Space>

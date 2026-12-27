@@ -734,8 +734,9 @@ impl LocalStore {
             existing.status.clone()
         };
 
-        sqlx::query(
-            "UPDATE labor_receiving_docs SET contract_name = ?, status = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let res = sqlx::query(
+            "UPDATE labor_receiving_docs SET contract_name = ?, status = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(&contract_name)
         .bind(&status)
@@ -743,9 +744,13 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .bind(existing.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("领用单据已被他人修改，请刷新后重试".into()));
+        }
 
         if let Some(details) = input.get("details").and_then(|v| v.as_array()) {
             for d in details {
@@ -788,11 +793,12 @@ impl LocalStore {
                 .bind(user_id)
                 .bind(now)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
         }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_receiving_doc_detail(project_id, id)
             .await?
@@ -800,30 +806,32 @@ impl LocalStore {
     }
 
     pub async fn delete_receiving_doc(&self, project_id: &str, id: &str) -> DomainResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let _ = sqlx::query(
             "SELECT id FROM labor_receiving_docs WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(id)
         .bind(project_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or_else(|| DomainError::NotFound("领用单据不存在".into()))?;
         sqlx::query("DELETE FROM labor_receiving_summaries WHERE doc_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let now = now_ms();
         sqlx::query(
-            "UPDATE labor_receiving_docs SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+            "UPDATE labor_receiving_docs SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
 

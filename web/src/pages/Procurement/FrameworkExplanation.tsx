@@ -153,13 +153,14 @@ export function FrameworkExplanation() {
     },
     publishSuccessMessage: '已发布，框架协议事前说明状态变更为「已完成」',
   });
-  const { taskId, form, setForm, patchForm, editable } = sf;
+  const { taskId, form, setForm, setDirty, patchForm, editable } = sf;
 
   const updateRow = (
     field: 'inquiryRows' | 'priceCompareRows' | 'costRows' | 'referenceSuppliers',
     key: string,
     patch: Record<string, unknown>,
   ) => {
+    setDirty(true);
     setForm((f) => ({
       ...f,
       [field]: (f[field] as Keyed<unknown>[]).map((r) => (r.key === key ? { ...r, ...patch } : r)),
@@ -169,6 +170,7 @@ export function FrameworkExplanation() {
     field: 'inquiryRows' | 'priceCompareRows' | 'costRows' | 'referenceSuppliers',
     key: string,
   ) => {
+    setDirty(true);
     setForm((f) => ({
       ...f,
       [field]: (f[field] as Keyed<unknown>[]).filter((r) => r.key !== key),
@@ -181,6 +183,7 @@ export function FrameworkExplanation() {
     setImporting(true);
     try {
       const res: any = await procurementTaskApi.importPriceCompare(taskId);
+      setDirty(true);
       setForm((f) => ({
         ...f,
         priceCompareRows: withKeys(res?.priceCompareRows ?? []),
@@ -359,6 +362,7 @@ export function FrameworkExplanation() {
   ];
 
   const addRow = (field: 'inquiryRows' | 'priceCompareRows' | 'costRows' | 'referenceSuppliers') => {
+    setDirty(true);
     setForm((f) => {
       if (field === 'inquiryRows') {
         const blank: Keyed<InquiryRow> = {
@@ -413,6 +417,7 @@ export function FrameworkExplanation() {
       message.warning('询价情况表中暂无有效报价（单位 + 总价），无法自动填充');
       return;
     }
+    setDirty(true);
     setForm((f) => ({
       ...f,
       referenceSuppliers: winners.map((r) => ({ key: nextKey(), supplier: r.supplier, amount: r.amount })),

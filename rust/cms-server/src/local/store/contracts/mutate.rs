@@ -692,15 +692,19 @@ impl LocalStore {
                 "把合同置为「已签章」请用「签章」功能：它会同时保存签章件、记录签订日期与供应商快照".into(),
             ));
         }
-        sqlx::query(
-            "UPDATE contracts SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(status)
         .bind(now_ms())
         .bind(id)
+        .bind(c.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("合同状态已被他人修改，请刷新后重试".into()));
+        }
         if let Some(ref tid) = c.task_id {
             let _ = self.sync_contract_status(tid).await;
         }
@@ -768,8 +772,8 @@ impl LocalStore {
         let now = now_ms();
         let signed_at_str = fmt_ms(now);
 
-        sqlx::query(
-            "UPDATE contracts SET supplier_snapshot = ?, signed_file_path = ?, signed_file_name = ?, sign_date = ?, signed_date = ?, signed_at = ?, signed_remark = ?, status = 'SIGNED', exec_status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET supplier_snapshot = ?, signed_file_path = ?, signed_file_name = ?, sign_date = ?, signed_date = ?, signed_at = ?, signed_remark = ?, status = 'SIGNED', exec_status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(&snapshot_json)
         .bind(&final_path)
@@ -781,9 +785,13 @@ impl LocalStore {
         .bind(&next_exec)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("合同状态已被他人修改，请刷新后重试".into()));
+        }
 
         if let Some(ref tid) = existing.task_id {
             let _ = self.sync_contract_status(tid).await;
@@ -812,14 +820,18 @@ impl LocalStore {
                 "仅「待签章 / 已签章」的合同可驳回回合同起草".into(),
             ));
         }
-        sqlx::query(
-            "UPDATE contracts SET status = 'DRAFT', signed_file_path = NULL, exec_status = 'DRAFT', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET status = 'DRAFT', signed_file_path = NULL, exec_status = 'DRAFT', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(id)
+        .bind(c.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("合同状态已被他人修改，请刷新后重试".into()));
+        }
         self.sync_pay_ratio(id).await?;
         if let Some(ref tid) = c.task_id {
             let _ = self.sync_contract_status(tid).await;
@@ -853,14 +865,18 @@ impl LocalStore {
                 ));
             }
         }
-        sqlx::query(
-            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(id)
+        .bind(c.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("草稿状态已被他人修改，请刷新后重试".into()));
+        }
         Ok(true)
     }
 
