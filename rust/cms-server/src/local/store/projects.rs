@@ -576,20 +576,25 @@ impl LocalStore {
             .await?
             .ok_or_else(|| DomainError::NotFound("项目不存在".into()))?;
         self.check_project_references(id).await?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM project_members WHERE project_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE projects SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE projects SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("项目不存在".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(project)
     }
 

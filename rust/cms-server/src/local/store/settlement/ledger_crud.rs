@@ -496,14 +496,18 @@ impl LocalStore {
                     .join("；"),
             ));
         }
+        for (existing_id, payload) in &plans {
+            if existing_id.is_some() {
+                self.assert_contract_writable(opt_str(payload, "contractId").as_deref(), "导入结算台账")
+                    .await?;
+            }
+        }
         let mut created = 0usize;
         let mut updated = 0usize;
         for (existing_id, payload) in &plans {
             if let Some(eid) = existing_id {
-                self.assert_contract_writable(opt_str(payload, "contractId").as_deref(), "导入结算台账")
-                    .await?;
-                sqlx::query(
-                    "UPDATE settlement_ledgers SET month_invoice_amount = COALESCE(?, month_invoice_amount), year_settle_income = ?, cum_settle_income = ?, is_on_account = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+                let res = sqlx::query(
+                    "UPDATE settlement_ledgers SET month_invoice_amount = COALESCE(?, month_invoice_amount), year_settle_income = ?, cum_settle_income = ?, is_on_account = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
                 )
                 .bind(json_num(payload.get("monthInvoiceAmount")))
                 .bind(json_num(payload.get("yearSettleIncome")))
@@ -515,6 +519,9 @@ impl LocalStore {
                 .execute(&self.pool)
                 .await
                 .map_err(db_err)?;
+                if res.rows_affected() == 0 {
+                    return Err(DomainError::NotFound("结算台账记录不存在或已删除".into()));
+                }
                 updated += 1;
             } else {
                 self.create_settlement_ledger(payload, project_id, true).await?;

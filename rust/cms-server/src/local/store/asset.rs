@@ -218,6 +218,34 @@ impl LocalStore {
 
     pub async fn create_asset(&self, project_id: &str, input: &Value) -> DomainResult<AssetLedger> {
         let source_code = opt_str(input, &["sourceCode"]);
+        let supplier_id = opt_str(input, &["supplierId"]);
+        if let Some(ref sid) = supplier_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+            )
+            .bind(sid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+            }
+        }
+        let receipt_order_id = opt_str(input, &["receiptOrderId"]);
+        if let Some(ref roid) = receipt_order_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM receipt_orders WHERE id = ? AND project_id = ? AND deleted = 0",
+            )
+            .bind(roid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联收货单不存在或不属于当前项目".into()));
+            }
+        }
         let qty = num_from_val(input.get("qty"));
         let price = num_from_val(input.get("price"));
         let in_use_qty = num_from_val(input.get("inUseQty"));
@@ -280,7 +308,7 @@ impl LocalStore {
         .bind(qty)
         .bind(price)
         .bind(total_amount)
-        .bind(opt_str(input, &["supplierId"]))
+        .bind(&supplier_id)
         .bind(opt_str(input, &["receiveUnit"]))
         .bind(opt_str(input, &["responsible"]))
         .bind(in_use_qty)
@@ -297,7 +325,7 @@ impl LocalStore {
         .bind(original_total)
         .bind(transfer_out_price)
         .bind(transfer_out_amount)
-        .bind(opt_str(input, &["receiptOrderId"]))
+        .bind(&receipt_order_id)
         .bind(opt_str(input, &["receiptDetailId"]))
         .bind(now)
         .bind(now)

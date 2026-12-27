@@ -2641,3 +2641,54 @@ async fn audit11_optimistic_lock_and_deleted_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit12_create_contract_cross_project_idor_and_fk_guards() {
+    let (app, store, dir, admin_token) = setup_app().await;
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Proj 12", "code": "PRJ-O12" }))
+        .await
+        .unwrap();
+
+    // 1. P0: body.projectId must NOT override x-project-id on POST /api/contracts
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/contracts",
+        &admin_token,
+        Some("local-default-project"),
+        Some(json!({
+            "code": "CON-AUDIT12-001",
+            "name": "Scoped Contract 12",
+            "projectId": other_proj.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create contract failed: {:?}", resp);
+    let cid = resp["data"]["id"].as_str().unwrap();
+    let stored_pid: String = sqlx::query_scalar("SELECT project_id FROM contracts WHERE id = ?")
+        .bind(cid)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_pid, "local-default-project");
+
+    // 2. P2: create_asset rejects non-existent / cross-project supplierId
+    let bad_asset = store
+        .create_asset(
+            "local-default-project",
+            &json!({
+                "name": "Bad FK Asset",
+                "supplierId": "non-existent-supplier"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_asset.to_string().contains("供应商"),
+        "expected supplier FK error, got: {}",
+        bad_asset
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

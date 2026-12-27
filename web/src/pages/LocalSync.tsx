@@ -4,6 +4,7 @@ import { CloudSyncOutlined, ReloadOutlined, SaveOutlined, ApiOutlined, SaveFille
 import { http } from '@/api/http';
 import { message } from '@/utils/antdStatic';
 import { formatDateTime } from '@/utils/money';
+import { Can } from '@/components/Can';
 
 const { Title, Text } = Typography;
 
@@ -230,18 +231,24 @@ export function LocalSync() {
                 <Switch />
               </Form.Item>
               <Space>
-                <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={() => void onSave()}>
-                  保存配置
-                </Button>
-                <Button icon={<ApiOutlined />} loading={testing} onClick={() => void onTest()}>
-                  测试连接
-                </Button>
+                <Can code="system:config">
+                  <>
+                    <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={() => void onSave()}>
+                      保存配置
+                    </Button>
+                    <Button icon={<ApiOutlined />} loading={testing} onClick={() => void onTest()}>
+                      测试连接
+                    </Button>
+                  </>
+                </Can>
                 <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadStatus()}>
                   刷新状态
                 </Button>
-                <Button icon={<SaveFilled />} loading={backingUp} onClick={() => void onBackup()}>
-                  备份本地数据
-                </Button>
+                <Can code="system:config">
+                  <Button icon={<SaveFilled />} loading={backingUp} onClick={() => void onBackup()}>
+                    备份本地数据
+                  </Button>
+                </Can>
               </Space>
               {lastBackupPath && (
                 <Alert
@@ -259,9 +266,11 @@ export function LocalSync() {
           <Card
             title="本地状态与最近同步"
             extra={
-              <Button type="primary" icon={<CloudSyncOutlined />} loading={syncing} disabled={!status?.configured} onClick={() => void onSync()}>
-                立即同步
-              </Button>
+              <Can code="system:config">
+                <Button type="primary" icon={<CloudSyncOutlined />} loading={syncing} disabled={!status?.configured} onClick={() => void onSync()}>
+                  立即同步
+                </Button>
+              </Can>
             }
           >
             <Descriptions size="small" column={1} bordered>

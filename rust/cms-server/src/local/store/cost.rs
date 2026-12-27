@@ -1391,14 +1391,18 @@ impl LocalStore {
         self.build_profit_loss_snapshot_rows(id, project_id, &current.period, &prev_manual)
             .await?;
 
-        sqlx::query(
-            "UPDATE monthly_profit_losses SET version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE monthly_profit_losses SET version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(id)
+        .bind(project_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("月度盈亏分析记录不存在".into()));
+        }
 
         self.get_profit_loss_detail(project_id, id)
             .await?
@@ -1415,21 +1419,26 @@ impl LocalStore {
         .await
         .map_err(db_err)?
         .ok_or_else(|| DomainError::NotFound("月度盈亏分析记录不存在".into()))?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE monthly_profit_losses SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE monthly_profit_losses SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("月度盈亏分析记录不存在".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
 

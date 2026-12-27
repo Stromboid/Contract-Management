@@ -127,17 +127,28 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
 
   useEffect(() => {
     if (!currentProjectId) return;
+    let alive = true;
     projectApi
       .detail(currentProjectId)
-      .then((res: any) => setProject(res ?? {}))
-      .catch(() => setProject({}));
+      .then((res: any) => {
+        if (alive) setProject(res ?? {});
+      })
+      .catch(() => {
+        if (alive) setProject({});
+      });
+    return () => {
+      alive = false;
+    };
   }, [currentProjectId]);
 
+  const loadSeqRef = useRef(0);
   const loadDetail = useCallback(
     (id: string) => {
+      const seq = ++loadSeqRef.current;
       setDetailLoading(true);
       load(id)
         .then((res) => {
+          if (seq !== loadSeqRef.current) return;
           const d = res;
           setDetail(d);
           if (d && onLoaded) onLoaded(d, setForm);
@@ -146,10 +157,13 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
           reEditRef.current = false;
         })
         .catch(() => {
+          if (seq !== loadSeqRef.current) return;
           setDetail(null);
           setForm(emptyForm);
         })
-        .finally(() => setDetailLoading(false));
+        .finally(() => {
+          if (seq === loadSeqRef.current) setDetailLoading(false);
+        });
     },
     [load, initForm, onLoaded, emptyForm],
   );
@@ -221,7 +235,7 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
   };
 
   const handlePublish = async () => {
-    if (!taskId) return;
+    if (!taskId || publishing) return;
     setPublishing(true);
     try {
       await save(taskId, withVersion(buildSavePayload(form)));

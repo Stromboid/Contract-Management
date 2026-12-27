@@ -242,13 +242,14 @@ impl LocalStore {
         };
         let status = parse_proc_tpl_status(input.get("status"), ex.status)?;
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         if module_type != ex.module_type {
             if let Some(conflict_row) = sqlx::query(
                 "SELECT * FROM procurement_templates WHERE module_type = ? AND id <> ? AND deleted = 0",
             )
             .bind(&module_type)
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?
             {
@@ -267,18 +268,16 @@ impl LocalStore {
                 .bind(c_ex.version)
                 .bind(user_id)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
                 sqlx::query("DELETE FROM procurement_templates WHERE id = ?")
                     .bind(&c_ex.id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
             }
         }
-
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let vid = Uuid::new_v4().simple().to_string();
         sqlx::query(
             "INSERT INTO procurement_template_versions (id, template_id, template_name, content, variables, tags, version, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",

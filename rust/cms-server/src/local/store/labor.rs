@@ -453,8 +453,8 @@ impl LocalStore {
         let sub_content = opt_str(input, &["subcontractContent"]).or(existing.subcontract_content);
         let remark = opt_str(input, &["remark"]).or(existing.remark);
         let now = now_ms();
-        sqlx::query(
-            "UPDATE labor_auth_ledgers SET signed_auth_file = ?, signature_screenshot = ?, authorized_person = ?, authorized_person_id_no = ?, subcontract_content = ?, remark = ?, status = 'COMPLETED', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE labor_auth_ledgers SET signed_auth_file = ?, signature_screenshot = ?, authorized_person = ?, authorized_person_id_no = ?, subcontract_content = ?, remark = ?, status = 'COMPLETED', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(&signed_file)
         .bind(&sig_shot)
@@ -465,9 +465,13 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(project_id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("数据已被其他用户修改，请刷新后重试".into()));
+        }
         self.get_labor_ledger(project_id, id)
             .await?
             .ok_or_else(|| DomainError::Internal("完成分包授权台账失败".into()))
@@ -483,8 +487,8 @@ impl LocalStore {
             .await?
             .ok_or_else(|| DomainError::NotFound("分包授权台账记录不存在".into()))?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE labor_auth_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE labor_auth_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
@@ -492,6 +496,9 @@ impl LocalStore {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("分包授权台账记录不存在".into()));
+        }
         Ok(true)
     }
 

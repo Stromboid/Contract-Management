@@ -146,7 +146,7 @@ impl SyncEntityAdapter for ProjectSyncAdapter {
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 let mut proj = row_to_project(&r)?;
-                let members = store.list_project_members_raw(&proj.id, false).await.unwrap_or_default();
+                let members = store.list_project_members_raw(&proj.id, false).await?;
                 proj.members = members;
                 out.push(LocalSyncRecord {
                     entity_type: self.entity_type().into(),

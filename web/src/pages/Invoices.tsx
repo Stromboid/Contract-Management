@@ -238,6 +238,7 @@ function InvoiceEditor({ contractOptions, seed }: { contractOptions: any[]; seed
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadedVersion, setLoadedVersion] = useState<number | undefined>(undefined);
   const [images, setImages] = useState<UploadFile[]>([]);
   const [noStatus, setNoStatus] = useState<'' | 'error' | 'success'>('');
   const [noMsg, setNoMsg] = useState('');
@@ -301,15 +302,19 @@ function InvoiceEditor({ contractOptions, seed }: { contractOptions: any[]; seed
   }, [formContractId, statusIsRed, editingId, editing?.redOfInvoiceId]);
 
   useEffect(() => {
+    let alive = true;
     const load = async () => {
       form.resetFields();
       setImages([]);
+      setLoadedVersion(undefined);
       setNoStatus('');
       setNoMsg('');
       if (!editingId) return;
       setLoading(true);
       try {
         const row: any = await invoiceApi.detail(editingId);
+        if (!alive) return;
+        setLoadedVersion(row?.version);
         form.setFieldsValue({
           ...row,
           invoiceDate: row?.invoiceDate ? dayjs(row.invoiceDate) : null,
@@ -317,11 +322,14 @@ function InvoiceEditor({ contractOptions, seed }: { contractOptions: any[]; seed
         });
         setImages(row?.images || []);
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     };
     load();
     setDirty(false);
+    return () => {
+      alive = false;
+    };
     // 仅在换记录时回填（form 实例稳定）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingId]);
@@ -369,7 +377,7 @@ function InvoiceEditor({ contractOptions, seed }: { contractOptions: any[]; seed
     };
     setSaving(true);
     try {
-      if (editingId) await invoiceApi.update(editingId, { ...payload, version: editing?.version });
+      if (editingId) await invoiceApi.update(editingId, { ...payload, version: loadedVersion ?? editing?.version });
       else await invoiceApi.create(payload);
       message.success('保存成功');
       // 新建红冲票会联动作废原票 / 改动台账归集：台账、合同台账、工作台一并刷新

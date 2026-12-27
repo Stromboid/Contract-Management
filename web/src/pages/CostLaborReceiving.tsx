@@ -348,6 +348,8 @@ function DocEditor({ id }: { id: string }) {
     [rows],
   );
 
+  const canEdit = usePermission('cost:edit');
+
   return (
     <EditorTabPage
       listPath={LIST_PATH}
@@ -356,17 +358,19 @@ function DocEditor({ id }: { id: string }) {
       saving={saving}
       dirty={rows.some((r: any) => r._dirty) || !!doc?._headDirty}
       closeOnSave={false}
-      onSave={save}
+      onSave={canEdit ? save : undefined}
       footerExtra={
         <Space wrap>
-          {doc?.status !== DOC_STATUS.COMPLETED && (
+          {canEdit && doc?.status !== DOC_STATUS.COMPLETED && (
             <Button onClick={markComplete} disabled={!doc}>
               标记完成
             </Button>
           )}
-          <Button icon={<ReloadOutlined />} onClick={load} disabled={!doc}>
-            从收领单刷新
-          </Button>
+          {canEdit && (
+            <Button icon={<ReloadOutlined />} onClick={load} disabled={!doc}>
+              从收领单刷新
+            </Button>
+          )}
           <Button
             icon={<DownloadOutlined />}
             disabled={!doc}

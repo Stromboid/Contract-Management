@@ -486,6 +486,35 @@ impl LocalStore {
             }
         }
 
+        let supplier_id = opt_str(data, "supplierId");
+        if let Some(ref sid) = supplier_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+            )
+            .bind(sid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+            }
+        }
+        let receipt_order_id = opt_str(data, "receiptOrderId");
+        if let Some(ref roid) = receipt_order_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM receipt_orders WHERE id = ? AND project_id = ? AND deleted = 0",
+            )
+            .bind(roid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联收货单不存在或不属于当前项目".into()));
+            }
+        }
+
         let id = Uuid::new_v4().simple().to_string();
         let now = now_ms();
         sqlx::query(

@@ -166,7 +166,9 @@ pub async fn run_sync_with_registry(store: &LocalStore, registry: &SyncRegistry)
                         "remote": remote,
                     }))
                     .unwrap_or_default();
-                    let _ = client.put_object(&ck, cbody, Some("application/json")).await;
+                    if let Err(e) = client.put_object(&ck, cbody, Some("application/json")).await {
+                        report.errors.push(format!("上传冲突记录 {} 失败: {}", ck, e));
+                    }
                 } else if remote_wins {
                     adapter.apply_remote(store, &remote).await?;
                     report.pulled += 1;
@@ -211,7 +213,9 @@ pub async fn run_sync_with_registry(store: &LocalStore, registry: &SyncRegistry)
                         "deleted": remote.deleted,
                     }))
                     .unwrap_or_default();
-                    let _ = client.put_object(&ck, clog, Some("application/json")).await;
+                    if let Err(e) = client.put_object(&ck, clog, Some("application/json")).await {
+                        report.errors.push(format!("上传同步变更日志 {} 失败: {}", ck, e));
+                    }
                 }
                 Err(e) => report.errors.push(format!("推送 {} 失败: {}", key, e)),
             }

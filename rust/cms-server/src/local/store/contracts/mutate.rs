@@ -18,15 +18,29 @@ impl LocalStore {
         created_by: Option<&str>,
         strict_code: bool,
     ) -> DomainResult<Contract> {
-        let project_id = str_field(input, "projectId")
-            .or_else(|| {
-                header_project_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
+        let project_id = header_project_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| str_field(input, "projectId"))
             .ok_or_else(|| {
                 DomainError::ProjectRequired("缺少项目上下文（projectId / x-project-id）".into())
             })?;
+        let task_id = opt_str(input, "taskId");
+        if let Some(ref tid) = task_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM procurement_tasks WHERE id = ? AND project_id = ? AND deleted = 0",
+            )
+            .bind(tid)
+            .bind(&project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest(
+                    "关联采购任务不存在或不属于当前项目".into(),
+                ));
+            }
+        }
 
         let mut code = str_field(input, "code").or_else(|| str_field(input, "contractCode"));
         if strict_code && code.is_none() {
@@ -180,6 +194,7 @@ impl LocalStore {
         let sign_date = normalize_date_str(input.get("signDate"));
         let exec_status = opt_str(input, "execStatus");
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO contracts (id, project_id, code, contract_code, name, type_code, sub_type_code, supplier_id, sign_date, amount, contract_amount, tax_rate_pct, payment_method_code, is_framework, is_supplement, parent_contract_id, year_seq, code_abbr_used, supplement_seq, supplement_type_code, exec_status, status, template_id, form_data, material_description, technical_clause_id, quality_clause_id, payment_clause_id, acceptance_clause_id, remark, payment_mode, monthly_rate, grace_days, interest_cap_ratio, created_by, task_id, version, synced, deleted, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)",
@@ -219,10 +234,10 @@ impl LocalStore {
         .bind(json_i64(input.get("graceDays")))
         .bind(json_num(input.get("interestCapRatio")))
         .bind(created_by.map(|s| s.to_string()).or_else(|| opt_str(input, "createdBy")))
-        .bind(opt_str(input, "taskId"))
+        .bind(&task_id)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -232,11 +247,6 @@ impl LocalStore {
                 db_err(e)
             }
         })?;
-
-        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
-            self.save_contract_ext_internal(&id, ext_val, false).await?;
-        }
-        self.sync_pay_ratio(&id).await?;
 
         for (file_name, url, size) in attachments {
             let aid = Uuid::new_v4().simple().to_string();
@@ -249,10 +259,16 @@ impl LocalStore {
             .bind(url)
             .bind(size)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
+
+        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
+            self.save_contract_ext_internal(&id, ext_val, false).await?;
+        }
+        self.sync_pay_ratio(&id).await?;
 
         if let Some(mids) = input.get("materialIds").and_then(|v| v.as_array()) {
             let ids: Vec<String> = mids

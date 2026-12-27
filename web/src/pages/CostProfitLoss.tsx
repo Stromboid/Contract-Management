@@ -332,6 +332,8 @@ function ProfitEditor({ id }: { id: string }) {
     [details],
   );
 
+  const canEdit = usePermission('cost:edit');
+
   return (
     <EditorTabPage
       listPath={LIST_PATH}
@@ -339,12 +341,14 @@ function ProfitEditor({ id }: { id: string }) {
       saving={saving}
       dirty={dirty}
       closeOnSave={false}
-      onSave={save}
+      onSave={canEdit ? save : undefined}
       footerExtra={
         <Space wrap>
-          <Button icon={<ReloadOutlined />} onClick={doReSnapshot} disabled={!rec}>
-            重新抓取
-          </Button>
+          {canEdit && (
+            <Button icon={<ReloadOutlined />} onClick={doReSnapshot} disabled={!rec}>
+              重新抓取
+            </Button>
+          )}
           <Button
             icon={<DownloadOutlined />}
             disabled={!rec}

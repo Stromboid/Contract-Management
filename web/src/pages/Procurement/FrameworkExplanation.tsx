@@ -643,7 +643,10 @@ export function FrameworkExplanation() {
                   onChange={(info) => {
                     const list = info.fileList.filter((f) => f.status !== 'removed');
                     setFileList(list);
-                    if (info.file.status === 'done') message.success(`「${info.file.name}」上传成功`);
+                    if (info.file.status === 'done') {
+                      setDirty(true);
+                      message.success(`「${info.file.name}」上传成功`);
+                    }
                     if (info.file.status === 'error') message.error(`「${info.file.name}」上传失败`);
                   }}
                 >
@@ -668,7 +671,10 @@ export function FrameworkExplanation() {
                         size="small"
                         danger
                         icon={<DeleteOutlined />}
-                        onClick={() => setFileList((l) => l.filter((x) => x.uid !== f.uid))}
+                        onClick={() => {
+                          setFileList((l) => l.filter((x) => x.uid !== f.uid));
+                          setDirty(true);
+                        }}
                       >
                         移除
                       </Button>

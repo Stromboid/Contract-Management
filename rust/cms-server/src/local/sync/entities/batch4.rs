@@ -84,7 +84,7 @@ impl SyncEntityAdapter for ProcurementTemplateSyncAdapter {
                 .bind(&id)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let versions: Vec<_> = ver_rows.iter().map(row_to_proc_tpl_ver).collect();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(
@@ -230,7 +230,7 @@ impl SyncEntityAdapter for ProcurementTaskSyncAdapter {
                 .bind(&id)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let items: Vec<_> = item_rows.iter().map(row_to_total_item).collect();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(
@@ -976,7 +976,7 @@ impl SyncEntityAdapter for ContractTemplateSyncAdapter {
                 .bind(&id)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let vars: Vec<_> = var_rows.iter().map(row_to_template_variable).collect();
                 let tpl = row_to_contract_template(&r, vars);
                 out.push(LocalSyncRecord {
@@ -1339,7 +1339,7 @@ impl SyncEntityAdapter for LaborReceivingDocSyncAdapter {
                 .bind(&id)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let details: Vec<_> = det_rows.iter().map(row_to_lrs).collect();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(
@@ -1498,7 +1498,7 @@ impl SyncEntityAdapter for MonthlyProfitLossSyncAdapter {
                 .bind(&id)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let details: Vec<_> = det_rows.iter().map(row_to_mpl_detail).collect();
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(

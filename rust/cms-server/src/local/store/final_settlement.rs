@@ -566,26 +566,33 @@ impl LocalStore {
         let settled_at = before.settled_at.unwrap_or_else(|| fmt_ms(now));
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "UPDATE final_settlements SET attachment_url = ?, attachment_name = ?, status_code = 'SETTLED', settled_at = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE final_settlements SET attachment_url = ?, attachment_name = ?, status_code = 'SETTLED', settled_at = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(url.trim())
         .bind(file_name.trim())
         .bind(&settled_at)
         .bind(now)
         .bind(id)
+        .bind(before.version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("总结算单已被其他用户修改，请刷新后重试".into()));
+        }
 
-        sqlx::query(
-            "UPDATE contracts SET exec_status = 'DONE_SETTLED', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let cres = sqlx::query(
+            "UPDATE contracts SET exec_status = 'DONE_SETTLED', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(&before.contract_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if cres.rows_affected() == 0 {
+            return Err(DomainError::NotFound("关联合同不存在或已删除".into()));
+        }
         tx.commit().await.map_err(db_err)?;
 
         self.sync_pay_ratio(&before.contract_id).await?;

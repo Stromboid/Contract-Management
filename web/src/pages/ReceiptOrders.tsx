@@ -164,6 +164,7 @@ export function ReceiptOrders() {
   /** 供应单位选中：记录类型 + 名称；供应商/分包商各自联动合同下拉（只带该单位自己的合同） */
   const onPickSupplier = async (row: any, tab: string) => {
     setSupplierPickerOpen(false);
+    setDirty(true);
     headerForm.setFieldsValue({
       // 2026-11-20：供应单位 ID 走通用 supplyUnitId，supplierId 只在「供应商」类型下写
       // （原来各类型都把 id 塞进 supplierId，会撞供应商外键 → P2003）
@@ -206,6 +207,7 @@ export function ReceiptOrders() {
   /** 领用单位选中：分包商场景带出其领用过的材料 + 分包合同/领料人联动 */
   const onPickReceiving = async (row: any, tab: string) => {
     setUnitPickerOpen(false);
+    setDirty(true);
     headerForm.setFieldsValue({
       receivingUnitId: row.id,
       receivingUnitName: row.name,
@@ -361,6 +363,7 @@ export function ReceiptOrders() {
    * 此处分包合同仅落名称快照，不重复加载明细。
    */
   const onContractChange = async (contractId: string) => {
+    setDirty(true);
     const hit = contracts.find((c) => c.id === contractId) || supplySubContracts.find((c) => c.id === contractId);
     headerForm.setFieldsValue({ materialContractNo: hit?.code || '', settlementId: undefined });
     if (!contractId) {
@@ -897,7 +900,10 @@ export function ReceiptOrders() {
                 title="确认删除该附件？"
                 okText="删除"
                 okType="danger"
-                onConfirm={() => headerForm.setFieldsValue({ scanUrl: null, scanFileName: null })}
+                onConfirm={() => {
+                  headerForm.setFieldsValue({ scanUrl: null, scanFileName: null });
+                  setDirty(true);
+                }}
               >
                 <Button type="link" size="small" danger>删除</Button>
               </Popconfirm>

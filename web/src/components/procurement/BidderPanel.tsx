@@ -55,12 +55,17 @@ export function BidderPanel({ taskId, editable }: Props) {
   const [bidders, setBidders] = useState<BidderRow[]>([]);
   const [evaluations, setEvaluations] = useState<EvaluationRow[]>([]);
 
+  const loadSeqRef = { current: 0 };
+  const [seqState] = useState(() => loadSeqRef);
+
   const load = useCallback(() => {
     if (!taskId) return;
+    const seq = ++seqState.current;
     setLoading(true);
     procurementTaskApi
       .bidders(taskId)
       .then((res: any) => {
+        if (seq !== seqState.current) return;
         setBidders(Array.isArray(res?.bidders) ? res.bidders : []);
         setEvaluations(
           (Array.isArray(res?.evaluations) ? res.evaluations : []).map((e: any) => ({
@@ -75,11 +80,14 @@ export function BidderPanel({ taskId, editable }: Props) {
         );
       })
       .catch(() => {
+        if (seq !== seqState.current) return;
         setBidders([]);
         setEvaluations([]);
       })
-      .finally(() => setLoading(false));
-  }, [taskId]);
+      .finally(() => {
+        if (seq === seqState.current) setLoading(false);
+      });
+  }, [taskId, seqState]);
 
   useEffect(() => load(), [load]);
 

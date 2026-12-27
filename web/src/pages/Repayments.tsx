@@ -164,6 +164,7 @@ function RepaymentEditor({
   const editingId = (seed as any)?.id as string | undefined;
 
   useEffect(() => {
+    let alive = true;
     const load = async () => {
       form.resetFields();
       if (!editingId) {
@@ -174,6 +175,7 @@ function RepaymentEditor({
       setLoading(true);
       try {
         const detail: any = await repaymentApi.detail(editingId);
+        if (!alive) return;
         setLoadedVersion(detail?.version);
         // 注意：表单字段名必须与后端 RepaymentAgreement / RepaymentDetail 保持一致
         form.setFieldsValue({
@@ -185,13 +187,16 @@ function RepaymentEditor({
           })),
         });
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     };
     load();
     setDirty(false);
     setCodeStatus('');
     setCodeHelp('');
+    return () => {
+      alive = false;
+    };
     // 仅在换记录时回填（form 实例稳定）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingId]);

@@ -623,7 +623,7 @@ impl SyncEntityAdapter for UserSyncAdapter {
                 .bind(&uid)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let payload = json!({
                     "id": uid,
                     "username": r.try_get::<String, _>("username").unwrap_or_default(),
@@ -762,7 +762,7 @@ impl SyncEntityAdapter for RoleSyncAdapter {
                 .bind(&role.id)
                 .fetch_all(&store.pool)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 let mut payload = serde_json::to_value(&role)
                     .map_err(|e| DomainError::Internal(e.to_string()))?;
                 if let Some(obj) = payload.as_object_mut() {
