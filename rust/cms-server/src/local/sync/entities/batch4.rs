@@ -113,6 +113,11 @@ impl SyncEntityAdapter for ProcurementTemplateSyncAdapter {
             let p = &remote.payload;
             let deleted = if remote.deleted { 1_i64 } else { 0_i64 };
             let created_at = payload_opt_ms(p, "createdAt").unwrap_or(remote.updated_at);
+            let mut tx = store
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             sqlx::query(
                 r#"INSERT INTO procurement_templates (id, project_id, module_type, template_name, content, variables, tags, status, version, synced, deleted, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
@@ -141,20 +146,22 @@ impl SyncEntityAdapter for ProcurementTemplateSyncAdapter {
             .bind(deleted)
             .bind(created_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
             if remote.deleted {
-                let _ = sqlx::query("DELETE FROM procurement_template_versions WHERE template_id = ?")
+                sqlx::query("DELETE FROM procurement_template_versions WHERE template_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
             } else if let Some(vers) = p.get("versions").and_then(|v| v.as_array()) {
-                let _ = sqlx::query("DELETE FROM procurement_template_versions WHERE template_id = ?")
+                sqlx::query("DELETE FROM procurement_template_versions WHERE template_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 for v in vers {
                     let vid = payload_str(v, "id", &uuid::Uuid::new_v4().to_string());
                     let vname = payload_str(v, "templateName", "");
@@ -164,7 +171,7 @@ impl SyncEntityAdapter for ProcurementTemplateSyncAdapter {
                     let vnum = payload_opt_i64(v, "version").unwrap_or(1);
                     let vop = payload_opt_str(v, "operator");
                     let vcreated = payload_opt_ms(v, "createdAt").unwrap_or(remote.updated_at);
-                    let _ = sqlx::query(
+                    sqlx::query(
                         "INSERT OR REPLACE INTO procurement_template_versions (id, template_id, template_name, content, variables, tags, version, operator, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(vid)
@@ -176,10 +183,14 @@ impl SyncEntityAdapter for ProcurementTemplateSyncAdapter {
                     .bind(vnum)
                     .bind(vop)
                     .bind(vcreated)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 }
             }
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(())
         })
     }
@@ -249,6 +260,11 @@ impl SyncEntityAdapter for ProcurementTaskSyncAdapter {
             let deleted = if remote.deleted { 1_i64 } else { 0_i64 };
             let created_at = payload_opt_ms(p, "createdAt").unwrap_or(remote.updated_at);
             let task_project_id = payload_str(p, "projectId", "local-default-project");
+            let mut tx = store
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             sqlx::query(
                 r#"INSERT INTO procurement_tasks (
                     id, project_id, task_no, type, content, purpose, status, stage, pre_meeting_required,
@@ -301,24 +317,26 @@ impl SyncEntityAdapter for ProcurementTaskSyncAdapter {
             .bind(deleted)
             .bind(created_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
             if remote.deleted {
-                let _ = sqlx::query("DELETE FROM procurement_total_items WHERE task_id = ?")
+                sqlx::query("DELETE FROM procurement_total_items WHERE task_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
             } else if let Some(items) = p.get("totalItems").and_then(|v| v.as_array()) {
-                let _ = sqlx::query("DELETE FROM procurement_total_items WHERE task_id = ?")
+                sqlx::query("DELETE FROM procurement_total_items WHERE task_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 for (idx, it) in items.iter().enumerate() {
                     let iid = payload_str(it, "id", &uuid::Uuid::new_v4().to_string());
                     let ipid = payload_opt_str(it, "projectId").unwrap_or_else(|| task_project_id.clone());
-                    let _ = sqlx::query(
+                    sqlx::query(
                         r#"INSERT OR REPLACE INTO procurement_total_items (
                             id, project_id, task_id, material_base_id, material_name, spec, unit,
                             qty, income_price, std_cost, market_price, info_price, plan_price,
@@ -342,10 +360,14 @@ impl SyncEntityAdapter for ProcurementTaskSyncAdapter {
                     .bind(payload_opt_i64(it, "version").unwrap_or(0))
                     .bind(created_at)
                     .bind(remote.updated_at)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 }
             }
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(())
         })
     }
@@ -979,6 +1001,11 @@ impl SyncEntityAdapter for ContractTemplateSyncAdapter {
             let p = &remote.payload;
             let deleted = if remote.deleted { 1_i64 } else { 0_i64 };
             let created_at = payload_opt_ms(p, "createdAt").unwrap_or(remote.updated_at);
+            let mut tx = store
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             sqlx::query(
                 r#"INSERT INTO contract_templates (
                     id, name, category_code, tags, status, version, content, file_url, file_name,
@@ -1007,27 +1034,29 @@ impl SyncEntityAdapter for ContractTemplateSyncAdapter {
             .bind(deleted)
             .bind(created_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
             if remote.deleted {
-                let _ = sqlx::query("DELETE FROM template_variables WHERE template_id = ?")
+                sqlx::query("DELETE FROM template_variables WHERE template_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
             } else if let Some(vars) = p.get("variables").and_then(|v| v.as_array()) {
-                let _ = sqlx::query("DELETE FROM template_variables WHERE template_id = ?")
+                sqlx::query("DELETE FROM template_variables WHERE template_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 for v in vars {
                     let vid = payload_str(v, "id", &uuid::Uuid::new_v4().to_string());
                     let vkey = payload_str(v, "varKey", "");
                     if vkey.is_empty() {
                         continue;
                     }
-                    let _ = sqlx::query(
+                    sqlx::query(
                         "INSERT OR REPLACE INTO template_variables (id, template_id, var_key, var_label, source_type, default_value, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(vid)
@@ -1037,10 +1066,14 @@ impl SyncEntityAdapter for ContractTemplateSyncAdapter {
                     .bind(payload_str(v, "sourceType", "MANUAL"))
                     .bind(payload_opt_str(v, "defaultValue"))
                     .bind(payload_opt_ms(v, "createdAt").unwrap_or(remote.updated_at))
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 }
             }
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(())
         })
     }
@@ -1339,6 +1372,11 @@ impl SyncEntityAdapter for LaborReceivingDocSyncAdapter {
             let doc_sub_id = payload_str(p, "subcontractorId", "");
             let doc_sub_name = payload_str(p, "subcontractorName", "");
             let doc_period = payload_str(p, "period", "");
+            let mut tx = store
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             sqlx::query(
                 r#"INSERT INTO labor_receiving_docs (
                     id, project_id, doc_no, subcontractor_id, subcontractor_name, period, contract_name,
@@ -1365,25 +1403,27 @@ impl SyncEntityAdapter for LaborReceivingDocSyncAdapter {
             .bind(deleted)
             .bind(created_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
             if remote.deleted {
-                let _ = sqlx::query("DELETE FROM labor_receiving_summaries WHERE doc_id = ?")
+                sqlx::query("DELETE FROM labor_receiving_summaries WHERE doc_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
             } else if let Some(details) = p.get("details").and_then(|v| v.as_array()) {
-                let _ = sqlx::query("DELETE FROM labor_receiving_summaries WHERE doc_id = ?")
+                sqlx::query("DELETE FROM labor_receiving_summaries WHERE doc_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 for d in details {
                     let did = payload_str(d, "id", &uuid::Uuid::new_v4().to_string());
                     let d_created = payload_opt_ms(d, "createdAt").unwrap_or(remote.updated_at);
                     let d_updated = payload_opt_ms(d, "updatedAt").unwrap_or(remote.updated_at);
-                    let _ = sqlx::query(
+                    sqlx::query(
                         r#"INSERT OR REPLACE INTO labor_receiving_summaries (
                             id, project_id, doc_id, subcontractor_id, subcontractor_name, period,
                             material_name, spec, unit, unit_price, price_overridden,
@@ -1411,10 +1451,14 @@ impl SyncEntityAdapter for LaborReceivingDocSyncAdapter {
                     .bind(payload_opt_i64(d, "version").unwrap_or(0))
                     .bind(d_created)
                     .bind(d_updated)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 }
             }
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(())
         })
     }
@@ -1483,6 +1527,11 @@ impl SyncEntityAdapter for MonthlyProfitLossSyncAdapter {
             let p = &remote.payload;
             let deleted = if remote.deleted { 1_i64 } else { 0_i64 };
             let created_at = payload_opt_ms(p, "createdAt").unwrap_or(remote.updated_at);
+            let mut tx = store
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             sqlx::query(
                 r#"INSERT INTO monthly_profit_losses (
                     id, project_id, period, six_savings_amount, total_deduct_amount, remark, created_by,
@@ -1505,23 +1554,25 @@ impl SyncEntityAdapter for MonthlyProfitLossSyncAdapter {
             .bind(deleted)
             .bind(created_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
             if remote.deleted {
-                let _ = sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
+                sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
             } else if let Some(details) = p.get("details").and_then(|v| v.as_array()) {
-                let _ = sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
+                sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 for (idx, d) in details.iter().enumerate() {
                     let did = payload_str(d, "id", &uuid::Uuid::new_v4().to_string());
-                    let _ = sqlx::query(
+                    sqlx::query(
                         r#"INSERT OR REPLACE INTO monthly_profit_loss_details (
                             id, profit_loss_id, sort_order, subcontractor_id, labor_team_name, owner,
                             material_name, spec, unit, unit_price, entry_qty, design_qty, loss_rate,
@@ -1552,10 +1603,14 @@ impl SyncEntityAdapter for MonthlyProfitLossSyncAdapter {
                     .bind(payload_opt_str(d, "remark"))
                     .bind(remote.updated_at)
                     .bind(remote.updated_at)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
                 }
             }
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(())
         })
     }

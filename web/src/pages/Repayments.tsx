@@ -157,6 +157,7 @@ function RepaymentEditor({
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [loadedVersion, setLoadedVersion] = useState<number | undefined>(undefined);
   const [codeStatus, setCodeStatus] = useState<'' | 'error' | 'success'>('');
   const [codeHelp, setCodeHelp] = useState<string>('');
   /** 列表页递过来的整行；有 id 时按 id 拉详情（编辑器标签与列表是两个独立实例，拿不到列表的 state） */
@@ -166,12 +167,14 @@ function RepaymentEditor({
     const load = async () => {
       form.resetFields();
       if (!editingId) {
+        setLoadedVersion(undefined);
         form.setFieldsValue({ details: [{}] });
         return;
       }
       setLoading(true);
       try {
         const detail: any = await repaymentApi.detail(editingId);
+        setLoadedVersion(detail?.version);
         // 注意：表单字段名必须与后端 RepaymentAgreement / RepaymentDetail 保持一致
         form.setFieldsValue({
           ...detail,
@@ -239,7 +242,7 @@ function RepaymentEditor({
         dueDate:formatDayOrNull(d.dueDate) ?? undefined,
       })),
       // 乐观锁：编辑态必须回传 version，否则后端 assertVersion 抛 409
-      version: (seed as any)?.version,
+      version: loadedVersion ?? (seed as any)?.version,
     };
     setSaving(true);
     try {

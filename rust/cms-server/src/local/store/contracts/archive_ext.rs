@@ -456,18 +456,25 @@ impl LocalStore {
         }
         let now = now_ms();
         let archived_at = fmt_ms(now);
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for cid in &chain_ids {
-            sqlx::query(
-                "UPDATE contracts SET archived_at = ?, archived_by = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            let res = sqlx::query(
+                "UPDATE contracts SET archived_at = ?, archived_by = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0 AND (archived_at IS NULL OR archived_at = '')",
             )
             .bind(&archived_at)
             .bind(operator_name)
             .bind(now)
             .bind(cid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-            self.insert_contract_change_log(
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "合同状态已变更或已归档，请刷新后重试".into(),
+                ));
+            }
+            Self::insert_contract_change_log_conn(
+                &mut *tx,
                 cid,
                 "archivedAt",
                 "归档",
@@ -478,6 +485,7 @@ impl LocalStore {
             )
             .await?;
         }
+        tx.commit().await.map_err(db_err)?;
         self.get_contract_detail(id, Some(project_id))
             .await?
             .ok_or_else(|| DomainError::Internal("归档后读取合同失败".into()))

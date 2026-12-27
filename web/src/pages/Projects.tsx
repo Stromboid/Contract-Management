@@ -134,17 +134,19 @@ function ProjectList() {
       />
 
       <Modal title={`项目成员 · ${current?.name || ''}`} width={520} centered open={memberDrawer} onCancel={() => setMemberDrawer(false)} footer={null} styles={{ body: { maxHeight: 'calc(100vh - 220px)', overflowY: 'auto' } }}>
-        <Row gutter={8} style={{ marginBottom: 16 }}>
-          <Col flex="auto">
-            <Select<string | null>
-              style={{ width: '100%' }}
-              placeholder="选择用户"
-              options={users.map((u: any) => ({ value: u.id, label: `${u.realName}（${u.username}）` }))}
-              onChange={(userId) => { if (userId) addMember(userId, 'MEMBER'); }}
-              value={null}
-            />
-          </Col>
-        </Row>
+        <Can code="project:edit">
+          <Row gutter={8} style={{ marginBottom: 16 }}>
+            <Col flex="auto">
+              <Select<string | null>
+                style={{ width: '100%' }}
+                placeholder="选择用户"
+                options={users.map((u: any) => ({ value: u.id, label: `${u.realName}（${u.username}）` }))}
+                onChange={(userId) => { if (userId) addMember(userId, 'MEMBER'); }}
+                value={null}
+              />
+            </Col>
+          </Row>
+        </Can>
         <Table
         scroll={{ x: 'max-content' }}
           rowKey="id"
@@ -159,17 +161,26 @@ function ProjectList() {
               title: '项目角色',
               dataIndex: 'roleCode',
               render: (v, row: any) => (
-                <Select
-                  size="small"
-                  value={v}
-                  style={{ width: 140 }}
-                  onChange={(roleCode) => addMember(row.userId, roleCode)}
-                  options={[
-                    { value: 'ADMIN', label: '项目管理员' },
-                    { value: 'MEMBER', label: '项目成员' },
-                    { value: 'READONLY', label: '只读用户' },
-                  ]}
-                />
+                <Can
+                  code="project:edit"
+                  fallback={
+                    <span>
+                      {v === 'ADMIN' ? '项目管理员' : v === 'READONLY' ? '只读用户' : '项目成员'}
+                    </span>
+                  }
+                >
+                  <Select
+                    size="small"
+                    value={v}
+                    style={{ width: 140 }}
+                    onChange={(roleCode) => addMember(row.userId, roleCode)}
+                    options={[
+                      { value: 'ADMIN', label: '项目管理员' },
+                      { value: 'MEMBER', label: '项目成员' },
+                      { value: 'READONLY', label: '只读用户' },
+                    ]}
+                  />
+                </Can>
               ),
             },
             {
@@ -177,14 +188,16 @@ function ProjectList() {
               width: 90,
               fixed: 'right',
               render: (_, row: any) => (
-                <Popconfirm title="移除该成员？" onConfirm={async () => {
-                  await projectApi.removeMember(current.id, row.userId);
-                  // 移除的可能是自己：刷新项目列表并归位失效的当前项目 id
-                  useAuthStore.getState().refreshProjects().catch(() => undefined);
-                  setMembers((await projectApi.members(current.id)) as any);
-                }}>
-                  <Button type="link" size="small" danger>移除</Button>
-                </Popconfirm>
+                <Can code="project:edit">
+                  <Popconfirm title="移除该成员？" onConfirm={async () => {
+                    await projectApi.removeMember(current.id, row.userId);
+                    // 移除的可能是自己：刷新项目列表并归位失效的当前项目 id
+                    useAuthStore.getState().refreshProjects().catch(() => undefined);
+                    setMembers((await projectApi.members(current.id)) as any);
+                  }}>
+                    <Button type="link" size="small" danger>移除</Button>
+                  </Popconfirm>
+                </Can>
               ),
             },
           ]}

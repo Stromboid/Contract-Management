@@ -1296,9 +1296,10 @@ impl LocalStore {
             Some(current.remark.clone())
         };
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        sqlx::query(
-            "UPDATE monthly_profit_losses SET six_savings_amount = ?, total_deduct_amount = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE monthly_profit_losses SET six_savings_amount = ?, total_deduct_amount = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(six_savings)
         .bind(total_deduct)
@@ -1306,9 +1307,15 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .bind(current.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "月度盈亏分析记录已被其他用户修改或删除，请刷新后重试".into(),
+            ));
+        }
 
         for (did, owner_opt, deduct, dremark_opt) in detail_patches {
             let mut set_parts = vec!["deduct_amount = ?".to_string(), "updated_at = ?".to_string()];
@@ -1331,10 +1338,11 @@ impl LocalStore {
             }
             q.bind(&did)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_profit_loss_detail(project_id, id)
             .await?

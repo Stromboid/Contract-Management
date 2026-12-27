@@ -507,9 +507,10 @@ impl LocalStore {
             return Ok(());
         }
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM contract_materials WHERE contract_id = ?")
             .bind(contract_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         for (i, b) in bases.iter().enumerate() {
@@ -526,10 +527,11 @@ impl LocalStore {
             .bind((i + 1) as i64)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -585,14 +587,20 @@ impl LocalStore {
             .await
             .map_err(db_err)?;
         }
-        sqlx::query(
-            "UPDATE contracts SET status = 'APPROVING', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET status = 'APPROVING', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now)
         .bind(contract_id)
+        .bind(c.version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "合同已被其他用户修改或删除，请刷新后重试".into(),
+            ));
+        }
         tx.commit().await.map_err(db_err)?;
 
         if let Some(ref tid) = c.task_id {

@@ -180,6 +180,11 @@ impl SyncEntityAdapter for ProjectSyncAdapter {
             let p = &remote.payload;
             let deleted: i64 = if remote.deleted { 1 } else { 0 };
             let created_at = payload_opt_ms(p, "createdAt").unwrap_or(remote.updated_at);
+            let mut tx = store
+                .pool
+                .begin()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             sqlx::query(
                 r#"INSERT INTO projects (
                     id, code, name, name_abbr, code_abbr, branch_company, branch_company_abbr,
@@ -241,15 +246,16 @@ impl SyncEntityAdapter for ProjectSyncAdapter {
             .bind(deleted)
             .bind(created_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
             if remote.deleted {
-                let _ = sqlx::query("DELETE FROM project_members WHERE project_id = ?")
+                sqlx::query("DELETE FROM project_members WHERE project_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
-                    .await;
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
             } else if let Some(members) = p.get("members").and_then(|v| v.as_array()) {
                 let mut keep_uids = Vec::new();
                 for m in members {
@@ -261,18 +267,19 @@ impl SyncEntityAdapter for ProjectSyncAdapter {
                     "SELECT user_id FROM project_members WHERE project_id = ?",
                 )
                 .bind(&remote.entity_id)
-                .fetch_all(&store.pool)
+                .fetch_all(&mut *tx)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
                 for euid in existing_uids {
                     if !keep_uids.iter().any(|k| k == &euid) {
-                        let _ = sqlx::query(
+                        sqlx::query(
                             "DELETE FROM project_members WHERE project_id = ? AND user_id = ?",
                         )
                         .bind(&remote.entity_id)
                         .bind(&euid)
-                        .execute(&store.pool)
-                        .await;
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| DomainError::Internal(e.to_string()))?;
                     }
                 }
                 for m in members {
@@ -284,7 +291,7 @@ impl SyncEntityAdapter for ProjectSyncAdapter {
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                         let m_created = payload_opt_ms(m, "createdAt").unwrap_or(remote.updated_at);
-                        let _ = sqlx::query(
+                        sqlx::query(
                             "INSERT INTO project_members (id, project_id, user_id, role_code, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, user_id) DO UPDATE SET role_code = excluded.role_code",
                         )
                         .bind(mid)
@@ -292,11 +299,15 @@ impl SyncEntityAdapter for ProjectSyncAdapter {
                         .bind(uid)
                         .bind(role)
                         .bind(m_created)
-                        .execute(&store.pool)
-                        .await;
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| DomainError::Internal(e.to_string()))?;
                     }
                 }
             }
+            tx.commit()
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(())
         })
     }

@@ -760,14 +760,20 @@ impl LocalStore {
                 ));
             }
         }
-        sqlx::query(
-            "UPDATE settlements SET status_code = 'DRAFT', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE settlements SET status_code = 'DRAFT', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(id)
+        .bind(before.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "数据已被其他用户修改，请刷新后重试".into(),
+            ));
+        }
         if let Some(ref cid) = before.contract_id {
             let _ = self.b2_link_orphans_for_contract(cid).await;
             let _ = self.b2_sync_ledger_by_contract(cid).await;

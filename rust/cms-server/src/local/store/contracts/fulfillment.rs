@@ -323,14 +323,17 @@ impl LocalStore {
         }
         self.assert_contract_writable(Some(contract_id), "删除履约节点")
             .await?;
-        sqlx::query(
-            "UPDATE contract_fulfillments SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contract_fulfillments SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(milestone_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("履约节点不存在".into()));
+        }
         Ok(true)
     }
 

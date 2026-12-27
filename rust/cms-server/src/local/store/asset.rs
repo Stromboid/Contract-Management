@@ -455,15 +455,21 @@ impl LocalStore {
             .await?
             .ok_or_else(|| DomainError::NotFound("资产台账记录不存在".into()))?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .bind(project_id)
+        .bind(item.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "资产台账记录已被其他用户修改，请刷新后重试".into(),
+            ));
+        }
         Ok(item)
     }
 

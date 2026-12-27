@@ -20,6 +20,7 @@ export function MaterialPoolTab({
 }) {
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [picker, setPicker] = useState(false);
 
   const load = useCallback(async () => {
@@ -39,11 +40,17 @@ export function MaterialPoolTab({
 
   const handleImport = async (ids: string[]) => {
     if (!ids.length) return message.warning('请勾选要添加的物料');
-    const res: any = await contractApi.poolAdd(contractId, ids);
-    message.success(`已添加 ${res?.added ?? ids.length} 项${res?.skipped ? `，跳过重复 ${res.skipped} 项` : ''}`);
-    setPicker(false);
-    load();
-    onChanged?.();
+    if (importing) return;
+    setImporting(true);
+    try {
+      const res: any = await contractApi.poolAdd(contractId, ids);
+      message.success(`已添加 ${res?.added ?? ids.length} 项${res?.skipped ? `，跳过重复 ${res.skipped} 项` : ''}`);
+      setPicker(false);
+      load();
+      onChanged?.();
+    } finally {
+      setImporting(false);
+    }
   };
 
   const handleRemove = async (id: string) => {
@@ -90,8 +97,9 @@ export function MaterialPoolTab({
 
       <MaterialPickerModal
         open={picker}
+        confirmLoading={importing}
         excludeIds={rows.map((r) => r.materialBaseId)}
-        onCancel={() => setPicker(false)}
+        onCancel={() => { if (!importing) setPicker(false); }}
         onOk={handleImport}
       />
     </Space>

@@ -2573,3 +2573,71 @@ async fn audit10_create_doc_template_ignores_cross_project_body_project_id() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audit11_optimistic_lock_and_deleted_guards() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+
+    // 1. delete_asset respects deleted = 0 / version
+    let created = store
+        .create_asset(
+            "local-default-project",
+            &json!({
+                "name": "Audit11 Asset",
+                "category": "EQUIPMENT",
+                "spec": "X1",
+                "unit": "台",
+                "qty": 1,
+                "unitPrice": 100.0
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .delete_asset("local-default-project", &created.id)
+        .await
+        .unwrap();
+    let second = store
+        .delete_asset("local-default-project", &created.id)
+        .await
+        .unwrap_err();
+    assert!(
+        second.to_string().contains("不存在"),
+        "second delete_asset should return NotFound, got: {}",
+        second
+    );
+
+    // 2. reject_settlement checks version & deleted = 0
+    let st_resp = store
+        .create_settlement(
+            &json!({
+                "code": "SET-AUDIT11-001",
+                "period": "2026-12",
+                "amount": 500.0
+            }),
+            "local-default-project",
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE settlements SET status_code = 'PENDING' WHERE id = ?")
+        .bind(&st_resp.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let stale_err = store
+        .reject_settlement(&st_resp.id, "local-default-project", Some(st_resp.version + 99))
+        .await
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("修改"),
+        "stale reject_settlement should Conflict, got: {}",
+        stale_err
+    );
+    let rejected = store
+        .reject_settlement(&st_resp.id, "local-default-project", Some(st_resp.version))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status_code.as_deref(), Some("DRAFT"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

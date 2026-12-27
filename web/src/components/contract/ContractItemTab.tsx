@@ -29,6 +29,7 @@ export function ContractItemTab({
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deriving, setDeriving] = useState(false);
   const [poolIds, setPoolIds] = useState<any[]>([]); // 物料编码清单（用于派生勾选）
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]); // 派生勾选项
   const [deriveOpen, setDeriveOpen] = useState(false);
@@ -110,11 +111,17 @@ export function ContractItemTab({
 
   const handleDerive = async () => {
     if (!selectedRowKeys.length) return message.warning('请勾选要添加的物料');
-    const res: any = await contractApi.draftDerive(contractId, selectedRowKeys);
-    message.success(`已添加 ${res?.added ?? 0} 行${res?.skipped ? `，跳过已存在 ${res.skipped} 行` : ''}`);
-    setDeriveOpen(false);
-    setSelectedRowKeys([]);
-    load();
+    if (deriving) return;
+    setDeriving(true);
+    try {
+      const res: any = await contractApi.draftDerive(contractId, selectedRowKeys);
+      message.success(`已添加 ${res?.added ?? 0} 行${res?.skipped ? `，跳过已存在 ${res.skipped} 行` : ''}`);
+      setDeriveOpen(false);
+      setSelectedRowKeys([]);
+      load();
+    } finally {
+      setDeriving(false);
+    }
   };
 
   const handleRemove = async (id: string) => {
@@ -176,7 +183,7 @@ export function ContractItemTab({
               >
                 全选
               </Button>
-              <Button size="small" type="primary" onClick={handleDerive}>
+              <Button size="small" type="primary" loading={deriving} onClick={handleDerive}>
                 确认添加到合同清单
               </Button>
             </Space>

@@ -772,8 +772,8 @@ impl LocalStore {
             let now = now_ms();
             let now_str = fmt_ms(now);
             let final_remark = remark.map(|s| s.to_string()).or(row.confirm_remark);
-            sqlx::query(
-                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            let res = sqlx::query(
+                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
             )
             .bind(target)
             .bind(operator_name)
@@ -781,9 +781,15 @@ impl LocalStore {
             .bind(&final_remark)
             .bind(now)
             .bind(id)
+            .bind(row.version)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "数据已被其他用户修改，请刷新后重试".into(),
+                ));
+            }
             let updated = self.get_daily_report(id, Some(project_id)).await?;
             return Ok(serde_json::to_value(updated).map_err(|e| DomainError::Internal(e.to_string()))?);
         }
@@ -824,8 +830,8 @@ impl LocalStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         for (r, target) in rows.iter().zip(targets.iter()) {
             let final_remark = remark.map(|s| s.to_string()).or_else(|| r.confirm_remark.clone());
-            sqlx::query(
-                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            let res = sqlx::query(
+                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
             )
             .bind(*target)
             .bind(operator_name)
@@ -833,9 +839,15 @@ impl LocalStore {
             .bind(&final_remark)
             .bind(now)
             .bind(&r.id)
+            .bind(r.version)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "部分现场记录已被其他用户修改，请刷新后重试".into(),
+                ));
+            }
         }
         tx.commit().await.map_err(db_err)?;
         Ok(json!({

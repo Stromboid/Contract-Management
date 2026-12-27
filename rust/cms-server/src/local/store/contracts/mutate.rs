@@ -501,7 +501,7 @@ impl LocalStore {
 
         let now = now_ms();
         let res = sqlx::query(
-            "UPDATE contracts SET code = ?, contract_code = ?, name = ?, type_code = ?, sub_type_code = ?, supplier_id = ?, sign_date = ?, amount = ?, contract_amount = ?, tax_rate_pct = ?, payment_method_code = ?, is_framework = ?, is_supplement = ?, supplement_type_code = ?, status = ?, template_id = ?, form_data = ?, material_description = ?, technical_clause_id = ?, quality_clause_id = ?, payment_clause_id = ?, acceptance_clause_id = ?, remark = ?, payment_mode = ?, task_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ?",
+            "UPDATE contracts SET code = ?, contract_code = ?, name = ?, type_code = ?, sub_type_code = ?, supplier_id = ?, sign_date = ?, amount = ?, contract_amount = ?, tax_rate_pct = ?, payment_method_code = ?, is_framework = ?, is_supplement = ?, supplement_type_code = ?, status = ?, template_id = ?, form_data = ?, material_description = ?, technical_clause_id = ?, quality_clause_id = ?, payment_clause_id = ?, acceptance_clause_id = ?, remark = ?, payment_mode = ?, task_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(&new_code)
         .bind(&new_code)
@@ -595,8 +595,8 @@ impl LocalStore {
             .ok_or_else(|| DomainError::Internal("更新合同后读取失败".into()))
     }
 
-    pub(super) async fn insert_contract_change_log(
-        &self,
+    pub(super) async fn insert_contract_change_log_conn(
+        conn: &mut sqlx::SqliteConnection,
         contract_id: &str,
         field: &str,
         label: &str,
@@ -618,10 +618,34 @@ impl LocalStore {
         .bind(op_id)
         .bind(op_name)
         .bind(now_ms())
-        .execute(&self.pool)
+        .execute(conn)
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    pub(super) async fn insert_contract_change_log(
+        &self,
+        contract_id: &str,
+        field: &str,
+        label: &str,
+        before_val: Option<&str>,
+        after_val: Option<&str>,
+        op_id: Option<&str>,
+        op_name: Option<&str>,
+    ) -> DomainResult<()> {
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        Self::insert_contract_change_log_conn(
+            &mut conn,
+            contract_id,
+            field,
+            label,
+            before_val,
+            after_val,
+            op_id,
+            op_name,
+        )
+        .await
     }
 
     pub async fn contract_changes(
