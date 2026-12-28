@@ -69,7 +69,7 @@ export function CloudSyncPill() {
       <Tag
         icon={<DisconnectOutlined />}
         style={{ cursor: 'pointer', marginInlineEnd: 0 }}
-        onClick={() => navigate('/local-sync')}
+        onClick={() => navigate('/offline/sync')}
       >
         本机模式
       </Tag>
@@ -96,7 +96,7 @@ export function CloudSyncPill() {
           color="warning"
           icon={<SyncOutlined />}
           style={{ cursor: 'pointer', marginInlineEnd: 0 }}
-          onClick={() => navigate('/local-sync')}
+          onClick={() => navigate('/offline/sync')}
         >
           待同步 ({pendingCount})
         </Tag>
@@ -109,7 +109,7 @@ export function CloudSyncPill() {
           color="success"
           icon={<CloudOutlined />}
           style={{ cursor: 'pointer', marginInlineEnd: 0 }}
-          onClick={() => navigate('/local-sync')}
+          onClick={() => navigate('/offline/sync')}
         >
           云端已连接
         </Tag>
