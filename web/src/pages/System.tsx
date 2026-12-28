@@ -4,6 +4,7 @@ import { Card, Table, Button, Form, Input, Select, Tree, Space, Modal, Popconfir
 import { message } from '@/utils/antdStatic';
 import { PlusOutlined, ReloadOutlined, DeleteOutlined } from '@ant-design/icons';
 import { authApi, systemApi } from '@/api/auth';
+import { checkDesktopUpdate, installDesktopUpdate, isTauriDesktop } from '@/components/AppUpdateChecker';
 import { useAuthStore } from '@/store/auth';
 import { useTable } from '@/hooks/useTable';
 import { TextArea } from '@/components/controls';
@@ -417,6 +418,7 @@ function ParamsTab() {
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [pinDisableMode, setPinDisableMode] = useState(false);
   const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [pinForm] = Form.useForm();
 
   const load = () => systemApi.params().then((r: any) => setParams(r || []));
@@ -490,6 +492,30 @@ function ParamsTab() {
     message.success(next === 'single_user' ? '已切换为本机单人免登模式' : '已切换为团队/云端协作模式');
   };
 
+  const handleManualUpdateCheck = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const res = await checkDesktopUpdate();
+      if (!res) return;
+      if (res.available) {
+        Modal.confirm({
+          title: `发现新版本 v${res.version}`,
+          content: res.body || `当前版本 v${res.currentVersion || '-'}，是否立即下载并重启安装？`,
+          okText: '立即更新',
+          cancelText: '稍后',
+          onOk: () => installDesktopUpdate(),
+        });
+      } else {
+        message.info(res.reason || `当前已是最新版本（v${res.currentVersion || '-'}）`);
+      }
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   return (
     <>
       {bootstrap?.isLocalServer && (
@@ -498,6 +524,11 @@ function ParamsTab() {
           style={{ marginBottom: 16 }}
           extra={
             <Space>
+              {isTauriDesktop() && (
+                <Button loading={checkingUpdate} onClick={() => void handleManualUpdateCheck()}>
+                  检查软件更新
+                </Button>
+              )}
               <Button
                 onClick={() =>
                   switchMode(bootstrap.appMode === 'single_user' ? 'cloud_bound' : 'single_user')

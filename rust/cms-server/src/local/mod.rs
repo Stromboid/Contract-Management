@@ -43,9 +43,14 @@ impl LocalServerHandle {
     }
 }
 
-/// 在独立线程内启动内嵌本地 Axum 服务（绑定 127.0.0.1 随机端口），供 Tauri 桌面壳加载。
+/// 在独立线程内启动内嵌本地 Axum 服务（默认绑定 127.0.0.1 随机端口，可通过 `CMS_LOCAL_PORT` 指定调试端口），供 Tauri 桌面壳加载。
 pub fn spawn_local_server(store: LocalStore) -> Result<LocalServerHandle, String> {
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("绑定本地端口失败: {}", e))?;
+    let bind_port: u16 = std::env::var("CMS_LOCAL_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", bind_port))
+        .map_err(|e| format!("绑定本地端口失败: {}", e))?;
     std_listener
         .set_nonblocking(true)
         .map_err(|e| format!("设置本地端口非阻塞失败: {}", e))?;
