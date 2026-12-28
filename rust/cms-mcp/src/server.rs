@@ -31,13 +31,9 @@ impl McpServer {
 
     pub async fn handle_rpc(&self, req: &Value) -> Option<Value> {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let id = req.get("id").cloned();
-
-        // 通知（无 id）处理
-        if id.is_none() {
+        let Some(id) = req.get("id").cloned() else {
             return None;
-        }
-        let id = id.unwrap();
+        };
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
         let result = match method {
@@ -75,9 +71,18 @@ impl McpServer {
                 let arg_name = argument.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 if arg_name == "typeCode" {
                     let value = argument.get("value").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                    let codes = self.client.dict_types("completion/complete").await;
-                    let filtered: Vec<Value> = codes.into_iter().filter(|c| c.to_lowercase().contains(&value)).map(Value::String).collect();
-                    Ok(json!({ "completion": { "values": filtered } }))
+                    self.client
+                        .dict_types("completion/complete")
+                        .await
+                        .map(|codes| {
+                            let filtered: Vec<Value> = codes
+                                .into_iter()
+                                .filter(|c| c.to_lowercase().contains(&value))
+                                .map(Value::String)
+                                .collect();
+                            json!({ "completion": { "values": filtered } })
+                        })
+                        .map_err(|e| (-32002, e.to_string()))
                 } else {
                     Ok(json!({ "completion": { "values": [] } }))
                 }

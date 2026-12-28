@@ -3,7 +3,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
 use chrono::{NaiveDateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
@@ -11,27 +11,8 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use std::collections::HashMap;
 
 use crate::auth::{authenticate, request_id_from_headers, ApiError};
+use crate::cloud::guard::{api_err, ok_resp, require_pool};
 use crate::AppState;
-
-fn ok_json(value: Value, rid: Option<String>) -> Value {
-    let mut m = Map::new();
-    m.insert("code".into(), json!(0));
-    m.insert("data".into(), value);
-    m.insert("message".into(), json!("ok"));
-    m.insert("timestamp".into(), json!(Utc::now().timestamp_millis()));
-    if let Some(r) = rid {
-        m.insert("requestId".into(), json!(r));
-    }
-    Value::Object(m)
-}
-
-fn ok_resp(status: StatusCode, value: Value, rid: Option<String>) -> Response {
-    (status, Json(ok_json(value, rid))).into_response()
-}
-
-fn api_err(status: StatusCode, code: i32, msg: impl Into<String>, rid: Option<String>) -> ApiError {
-    ApiError::new(status, code, msg, rid)
-}
 
 pub async fn cloud_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let rid = request_id_from_headers(&headers);
@@ -75,34 +56,33 @@ fn paginate(query: &HashMap<String, String>, max_page_size: i64) -> Result<(i64,
     Ok((page, page_size, (page - 1) * page_size))
 }
 
-async fn require_pool<'a>(state: &'a AppState, rid: Option<String>) -> Result<&'a sqlx::postgres::PgPool, ApiError> {
-    state.pool.as_ref().ok_or_else(|| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, "数据库未配置（DATABASE_URL）", rid))
-}
-
-async fn get_permissions(pool: &sqlx::postgres::PgPool, user_id: &str, is_super: bool, rid: Option<String>) -> Result<Vec<String>, ApiError> {
-    if is_super {
-        return Ok(sqlx::query(r#"SELECT code FROM "Permission""#)
+async fn get_permissions(
+    pool: &sqlx::postgres::PgPool,
+    user_id: &str,
+    is_super: bool,
+    rid: Option<String>,
+) -> Result<Vec<String>, ApiError> {
+    let rows = if is_super {
+        sqlx::query(r#"SELECT code FROM "Permission""#)
             .fetch_all(pool)
             .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询权限失败: {}", e), rid.clone()))?
-            .into_iter()
-            .filter_map(|r| r.try_get::<String, _>("code").ok())
-            .collect());
+    } else {
+        sqlx::query(
+            r#"SELECT DISTINCT p.code FROM "UserRole" ur
+               JOIN "Role" r ON r."id" = ur."roleId"
+               JOIN "RolePermission" rp ON rp."roleId" = r."id"
+               JOIN "Permission" p ON p.id = rp."permissionId"
+               WHERE ur."userId" = $1 AND r."status" = 1"#,
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
     }
-    Ok(sqlx::query(
-        r#"SELECT DISTINCT p.code FROM "UserRole" ur
-           JOIN "Role" r ON r."id" = ur."roleId"
-           JOIN "RolePermission" rp ON rp."roleId" = r."id"
-           JOIN "Permission" p ON p.id = rp."permissionId"
-           WHERE ur."userId" = $1 AND r."status" = 1"#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询用户权限失败: {}", e), rid.clone()))?
-    .into_iter()
-    .filter_map(|r| r.try_get::<String, _>("code").ok())
-    .collect())
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询权限失败: {}", e), rid))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.try_get::<String, _>("code").ok())
+        .collect())
 }
 
 fn row_to_project_full(r: &sqlx::postgres::PgRow) -> Value {
@@ -292,13 +272,13 @@ pub async fn login(
     let user_throttle_key = format!("ip:{}", ip);
     let throttle_key = format!("{}|{}", username.to_lowercase(), ip);
     if !check_login_throttle(&throttle_key, &user_throttle_key) {
-        if let Ok(pool) = require_pool(&state, rid.clone()).await {
+        if let Ok(pool) = require_pool(&state, rid.clone()) {
             write_login_log(pool, None, &username, &ip, "THROTTLED").await;
         }
         return Err(api_err(StatusCode::TOO_MANY_REQUESTS, 1429, "登录失败次数过多，请 15 分钟后再试", rid));
     }
 
-    let pool = require_pool(&state, rid.clone()).await?;
+    let pool = require_pool(&state, rid.clone())?;
     let row = sqlx::query(r#"SELECT id, username, password, "realName", status, "isSuperAdmin", "tokenVersion" FROM "User" WHERE username = $1"#)
         .bind(&username)
         .fetch_optional(pool)
@@ -388,7 +368,7 @@ pub async fn profile(
 ) -> Result<Response, ApiError> {
     let rid = request_id_from_headers(&headers);
     let user = authenticate(state.pool.as_ref(), state.jwt_secret.as_deref(), &headers, &Method::GET).await?;
-    let pool = require_pool(&state, rid.clone()).await?;
+    let pool = require_pool(&state, rid.clone())?;
     let row = sqlx::query(
         r#"SELECT id, username, "realName", phone, email, status, "isSuperAdmin", "tokenVersion", "lastLoginAt", "createdAt", "updatedAt"
            FROM "User" WHERE id = $1"#,
@@ -419,10 +399,7 @@ pub async fn profile(
 
     let perms = get_permissions(pool, &user.user_id, user.is_super_admin, rid.clone()).await?;
     let projects = load_user_projects(pool, &user.user_id, user.is_super_admin, rid.clone()).await?;
-    let param_rows = sqlx::query(r#"SELECT key, value FROM "SysParam""#)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询系统参数失败: {}", e), rid.clone()))?;
+    let param_rows = sqlx::query(r#"SELECT key, value FROM "SysParam""#).fetch_all(pool).await.unwrap_or_default();
     let mut params = Map::new();
     for pr in param_rows {
         let k: String = pr.try_get("key").unwrap_or_default();
@@ -509,7 +486,7 @@ pub async fn list_projects_cloud(
     if !user.has_permission("project:view") {
         return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:view", rid));
     }
-    let pool = require_pool(&state, rid.clone()).await?;
+    let pool = require_pool(&state, rid.clone())?;
     let (page, page_size, skip) = paginate(&query, 500).map_err(|e| ApiError { request_id: rid.clone(), ..e })?;
 
     let mut cq: QueryBuilder<Postgres> = QueryBuilder::new(r#"SELECT COUNT(*)::bigint AS c FROM "Project" WHERE 1=1"#);
@@ -588,7 +565,7 @@ pub async fn get_project_cloud(
     if !user.has_permission("project:view") {
         return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:view", rid));
     }
-    let pool = require_pool(&state, rid.clone()).await?;
+    let pool = require_pool(&state, rid.clone())?;
     let row = sqlx::query(r#"SELECT *, "selfContractAmount"::float8 AS "selfContractAmountFloat" FROM "Project" WHERE id = $1"#)
         .bind(&id)
         .fetch_optional(pool)
@@ -643,7 +620,7 @@ pub async fn create_project_cloud(
     if !user.has_permission("project:edit") {
         return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:edit", rid));
     }
-    let pool = require_pool(&state, rid.clone()).await?;
+    let pool = require_pool(&state, rid.clone())?;
     let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if code.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, 1001, "项目编码不能为空", rid));

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { formatMoney, formatDateTime } from '@/utils/money';
 import { Button, Descriptions, Empty, Form, Input, Modal, Space, Spin, Table, Tabs, Tag } from 'antd';
 import { message } from '@/utils/antdStatic';
@@ -118,7 +119,7 @@ export function ContractDetailModal({ contractId, onClose, onChanged }: Contract
     <>
       <Modal
         title="合同详情"
-        width={720}
+        width={920}
         centered
         open={open}
         onCancel={onClose}
@@ -214,13 +215,23 @@ export function ContractDetailModal({ contractId, onClose, onChanged }: Contract
 /** 合同详情弹窗正文：列数按弹窗容器宽度降级（DESIGN.md §10.2） */
 function ContractDetailInfo({ detail }: { detail: any }) {
   const { ref, size } = useContainerWidth<HTMLDivElement>();
+  const navigate = useNavigate();
+  const settleAmt = Number(detail.approvedSettleAmount ?? detail.settleAmount ?? 0);
+  const paidAmt = Number(detail.paidAmount ?? 0);
+  const contractAmt = Number(detail.amount ?? 0);
+  const unpaidPayable = Math.max(0, settleAmt - paidAmt);
+  const owe100 = Math.max(0, contractAmt - paidAmt);
   return (
     <div ref={ref} className="cq">
       <Descriptions column={size.isNarrow ? 1 : 2} size="small" bordered>
         <Descriptions.Item label="合同编号">{detail.code}</Descriptions.Item>
+        <Descriptions.Item label="财务一体化编号">{detail.financeCode || '-'}</Descriptions.Item>
         <Descriptions.Item label="合同名称">{detail.name}</Descriptions.Item>
+        <Descriptions.Item label="采购来源">{detail.procurementSource || '-'}</Descriptions.Item>
         <Descriptions.Item label="合同类型"><DictTag typeCode="contract_type" value={detail.typeCode} /></Descriptions.Item>
         <Descriptions.Item label="合同子类型"><DictTag typeCode="contract_sub_type" value={detail.subTypeCode} /></Descriptions.Item>
+        <Descriptions.Item label="是否厂家直采">{detail.isDirectFactory ? '是' : '否'}</Descriptions.Item>
+        <Descriptions.Item label="分供方类别">{detail.supplierCategory || '-'}</Descriptions.Item>
         {detail.codeAbbrUsed && <Descriptions.Item label="编号项目简称">{detail.codeAbbrUsed}</Descriptions.Item>}
         {detail.parentContractId && (
           <Descriptions.Item label="父合同" span={size.isNarrow ? 1 : 2}>
@@ -233,9 +244,26 @@ function ContractDetailInfo({ detail }: { detail: any }) {
         <Descriptions.Item label="联系人">{detail.supplier?.contactName || '-'}</Descriptions.Item>
         <Descriptions.Item label="联系人电话">{detail.supplier?.contactPhone || '-'}</Descriptions.Item>
         <Descriptions.Item label="合同额">{formatMoney(detail.amount)}</Descriptions.Item>
+        <Descriptions.Item label="审定结算 / 应付款">{formatMoney(settleAmt)}</Descriptions.Item>
+        <Descriptions.Item label="累计实付">{formatMoney(paidAmt)}</Descriptions.Item>
+        <Descriptions.Item label="应付未付">{formatMoney(unpaidPayable)}</Descriptions.Item>
+        <Descriptions.Item label="100% 欠款 / 审减额">{formatMoney(owe100)} / {formatMoney(detail.deductAuditAmount ?? 0)}</Descriptions.Item>
         <Descriptions.Item label="税率">{detail.taxRatePct != null ? `${Number(detail.taxRatePct).toFixed(2)}%` : '-'}</Descriptions.Item>
         <Descriptions.Item label="签订日期">{detail.signDate ? String(detail.signDate).slice(0, 10) : '-'}</Descriptions.Item>
         <Descriptions.Item label="执行情况"><DictTag typeCode="contract_execution_status" value={detail.execStatus} /></Descriptions.Item>
+        <Descriptions.Item label="投诉情况">{detail.complaint || '无投诉记录'}</Descriptions.Item>
+        <Descriptions.Item label="约定付款方式" span={size.isNarrow ? 1 : 2}>{detail.paymentTerms || '-'}</Descriptions.Item>
+        <Descriptions.Item label="关键时间节点（招标/进场/签订/交底/完工）" span={size.isNarrow ? 1 : 2}>
+          {[detail.bidDate, detail.entryDate, detail.signDate, detail.discloseDate, detail.finishDate].map((d) => (d ? String(d).slice(0, 10) : '-')).join(' / ')}
+        </Descriptions.Item>
+        <Descriptions.Item label="关联财务台账穿透" span={size.isNarrow ? 1 : 2}>
+          <Space wrap size={8}>
+            <Button size="small" onClick={() => navigate(`/finance/invoice?contractCode=${detail.code}`)}>发票登记 →</Button>
+            <Button size="small" onClick={() => navigate(`/finance/factoring?contractCode=${detail.code}`)}>保理费用 →</Button>
+            <Button size="small" onClick={() => navigate(`/finance/overdue?contractCode=${detail.code}`)}>逾期计算 →</Button>
+            <Button size="small" onClick={() => navigate(`/repayment?contractCode=${detail.code}`)}>还款协议 →</Button>
+          </Space>
+        </Descriptions.Item>
         <Descriptions.Item label="备注" span={size.isNarrow ? 1 : 2}>{detail.remark || '-'}</Descriptions.Item>
         {detail.attachments?.length ? (
           <Descriptions.Item label="附件" span={size.isNarrow ? 1 : 2}>

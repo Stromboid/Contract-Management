@@ -44,7 +44,7 @@ export function RecursiveMenu({
   return (
     <Menu
       mode="inline"
-      theme="dark"
+      theme="light"
       items={antdItems}
       selectedKeys={selectedKeys}
       openKeys={openKeys}

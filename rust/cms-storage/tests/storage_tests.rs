@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use cms_storage::{
     hash_local_file, parse_range, seed_postgres, AttachmentStorage, LocalFsStorage, MetaDb,
-    ParsedRange,
+    ParsedRange, PendingBlobMeta,
 };
 use futures_util::stream;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -56,11 +56,13 @@ async fn local_storage_two_phase_commit_and_idempotency_and_verify() {
             final_key,
             staged.size,
             &staged.sha256,
-            Some("proj1"),
-            Some("u1"),
-            Some("idem-key-1"),
-            Some("a.bin"),
-            Some("application/octet-stream"),
+            PendingBlobMeta {
+                project_id: Some("proj1"),
+                uploader_id: Some("u1"),
+                idempotency_key: Some("idem-key-1"),
+                original_name: Some("a.bin"),
+                mime: Some("application/octet-stream"),
+            },
         )
         .await
         .unwrap();
@@ -77,11 +79,13 @@ async fn local_storage_two_phase_commit_and_idempotency_and_verify() {
             "p/proj1/2026-12/other.bin",
             staged.size,
             &staged.sha256,
-            Some("proj1"),
-            Some("u1"),
-            Some("idem-key-1"),
-            Some("a.bin"),
-            None,
+            PendingBlobMeta {
+                project_id: Some("proj1"),
+                uploader_id: Some("u1"),
+                idempotency_key: Some("idem-key-1"),
+                original_name: Some("a.bin"),
+                mime: None,
+            },
         )
         .await
         .unwrap();
@@ -191,11 +195,10 @@ async fn reconcile_pending_deletes_staging_file_in_sqlite() {
         "local",
         staged.size,
         &staged.sha256,
-        None,
-        None,
-        None,
-        Some("src.bin"),
-        None,
+        cms_storage::PendingBlobMeta {
+            original_name: Some("src.bin"),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -254,7 +257,7 @@ async fn mark_restored_committed_updates_size_and_sha_on_existing_committed_row(
     .unwrap();
 
     let meta = MetaDb::Sqlite(pool);
-    meta.insert_pending("old-id", "p/1/a.bin", ".staging/old.bin", "local", 3, "oldsha", None, None, None, None, None)
+    meta.insert_pending("old-id", "p/1/a.bin", ".staging/old.bin", "local", 3, "oldsha", cms_storage::PendingBlobMeta::default())
         .await
         .unwrap();
     meta.mark_committed("old-id").await.unwrap();
@@ -443,11 +446,7 @@ async fn restore_attachments_rejects_existing_committed_key_without_deleting_it(
         "local",
         24,
         "deadbeef",
-        None,
-        None,
-        None,
-        None,
-        None,
+        cms_storage::PendingBlobMeta::default(),
     )
     .await
     .unwrap();

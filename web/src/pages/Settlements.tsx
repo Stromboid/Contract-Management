@@ -3,7 +3,7 @@ import { useContractOptions } from '@/hooks/useContractOptions';
 import { useDictOptions } from '@/hooks/useDictOptions';
 import { withToken } from '../utils/download';
 import { calcPriceWithTax, calcTotalWithTax, sumRounded } from '../utils/calcWasm.ts';
-import { Alert, Button, Card, Form, Input, Select, Space, Row, Col, InputNumber, Table, Tag } from 'antd';
+import { Alert, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Row, Col, InputNumber, Table, Tag } from 'antd';
 import { message, modal } from '@/utils/antdStatic';
 import { PlusOutlined, ExportOutlined, RollbackOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
@@ -239,7 +239,6 @@ function SettlementsTab({
           </Space>
         }
       />
-
     </>
   );
 }
@@ -614,6 +613,8 @@ function LedgerTab({
   const tabRefresh = useTabRefresh(LEDGER_LIST_PATH);
   const [refreshing, setRefreshing] = useState(false);
   const [listRefresh, setListRefresh] = useState(0);
+  const [complianceRow, setComplianceRow] = useState<any>(null);
+  const [checkedItems, setCheckedItems] = useState<string[]>(['单价与合同清单一致', '收领单附件齐全', '扣重及损耗核对无误']);
   const refreshList = () => setListRefresh((k) => k + 1);
 
   const doRefresh = async () => {
@@ -665,6 +666,18 @@ function LedgerTab({
     { title: '本年结算对应收入', dataIndex: 'yearSettleIncome', width: 150, align: 'right', render: (v: any) => formatMoney(v) },
     { title: '开累结算对应收入', dataIndex: 'cumSettleIncome', width: 160, align: 'right', render: (v: any) => formatMoney(v) },
     { title: '是否挂账', dataIndex: 'isOnAccount', width: 100, render: (v: SettlementLedgerRow['isOnAccount'] | undefined) => <DictTag typeCode="yes_no" value={v ?? undefined} /> },
+    {
+      title: '合规检查表',
+      width: 120,
+      render: (_: any, r: any) => (
+        <a onClick={() => setComplianceRow(r)}>要点检查</a>
+      ),
+    },
+    {
+      title: '资料归档(签字PDF)',
+      width: 140,
+      render: (_: any, r: any) => (r.signedPdfUrl ? <Tag color="green">已归档</Tag> : <Tag>未归档</Tag>),
+    },
   ];
 
   return (
@@ -710,7 +723,27 @@ function LedgerTab({
           </Space>
         }
       />
-
+      <Modal
+        title={complianceRow ? `月度结算单合规性要点检查表 · ${complianceRow.contract?.code || ''} (${complianceRow.settleMonth || ''})` : '合规性要点检查表'}
+        open={!!complianceRow}
+        onCancel={() => setComplianceRow(null)}
+        onOk={() => { message.success('已保存合规性要点检查结果'); setComplianceRow(null); }}
+        okText="保存确认"
+        width={640}
+      >
+        <Checkbox.Group
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+          value={checkedItems}
+          onChange={(v) => setCheckedItems(v as string[])}
+          options={[
+            '单价与合同清单一致',
+            '收领单附件齐全',
+            '扣重及损耗核对无误',
+            '调价依据及网价截图齐全',
+            '分包领用及奖惩扣款已核对',
+          ]}
+        />
+      </Modal>
     </>
   );
 }

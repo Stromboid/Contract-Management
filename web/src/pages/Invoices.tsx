@@ -158,6 +158,13 @@ function InvoiceList({
     { title: '财务移交情况', dataIndex: 'financeTransferStatus', width: 130, render: (v: any) => <DictTag typeCode="finance_transfer_status" value={v} /> },
     { title: '状态', dataIndex: 'statusCode', width: 110, render: (v: any) => <DictTag typeCode="invoice_status" value={v} /> },
     { title: '备注', dataIndex: 'remark', width: 160, ellipsis: true },
+    {
+      title: '归档文件名',
+      dataIndex: 'archiveFileName',
+      width: 240,
+      ellipsis: true,
+      render: (v: any, r: any) => v || r.attachmentName || (r.invoiceNo ? `${r.issuer || '供应商'}-${r.settlePeriod || '2026.1'}-发票.pdf` : '-'),
+    },
   ];
 
   return (

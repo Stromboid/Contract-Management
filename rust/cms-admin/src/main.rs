@@ -246,7 +246,9 @@ async fn run() -> Result<bool, String> {
                     let meta = MetaDb::Postgres(pool.clone());
                     migrate_postgres(&pool).await?;
                     let rep = restore_attachments(&from, storage.as_ref(), &meta).await?;
-                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                    let out = serde_json::to_string_pretty(&rep)
+                        .map_err(|e| format!("序列化恢复校验报告失败: {}", e))?;
+                    println!("{}", out);
                     Ok(rep.ok)
                 }
                 Commands::ScanLegacyAttachments { uploader } => {
@@ -268,8 +270,14 @@ async fn run() -> Result<bool, String> {
                         if existing_status.is_some() {
                             continue;
                         }
-                        let size = storage.size(&k).await?.unwrap_or(0);
-                        let sha = storage.sha256_of(&k).await?.unwrap_or_default();
+                        let size = storage
+                            .size(&k)
+                            .await?
+                            .ok_or_else(|| format!("扫描历史附件时对象消失: {}", k))?;
+                        let sha = storage
+                            .sha256_of(&k)
+                            .await?
+                            .ok_or_else(|| format!("无法计算历史附件 SHA-256: {}", k))?;
                         let pid = k.strip_prefix("p/").and_then(|r| r.split('/').next()).map(|s| s.to_string());
                         meta.insert_pending(
                             &uuid_like_id(),
@@ -278,11 +286,12 @@ async fn run() -> Result<bool, String> {
                             storage.driver_name(),
                             size,
                             &sha,
-                            pid.as_deref(),
-                            Some(&uploader),
-                            None,
-                            Some(&k),
-                            None,
+                            cms_storage::PendingBlobMeta {
+                                project_id: pid.as_deref(),
+                                uploader_id: Some(&uploader),
+                                original_name: Some(&k),
+                                ..Default::default()
+                            },
                         )
                         .await?;
                         meta.mark_committed_by_key(&k).await?;

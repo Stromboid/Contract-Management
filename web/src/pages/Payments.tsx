@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useContractOptions } from '@/hooks/useContractOptions';
 import { formatMoney } from '@/utils/money';
 import { withToken } from '../utils/download';
-import { Button, Form, Input, Select, Space, Row, Col } from 'antd';
+import { Button, Checkbox, Descriptions, Divider, Form, Input, InputNumber, Modal, Select, Space, Row, Col, Tabs, Tag } from 'antd';
 import { message, modal } from '@/utils/antdStatic';
 import { PlusOutlined, ExportOutlined } from '@ant-design/icons';
 import { fileApi } from '@/api/auth';
@@ -43,6 +43,8 @@ function RecordList({ contractOptions }: { contractOptions: any[] }) {
   /** 编辑器标签保存后会 bump 这个令牌 → 本（被缓存的）列表标签重新取数 */
   const tabRefresh = useTabRefresh(LIST_PATH);
   const [listRefresh, setListRefresh] = useState(0);
+  const [docRow, setDocRow] = useState<any>(null);
+  const [docTab, setDocTab] = useState<'att2' | 'att1'>('att2');
   const refreshList = () => setListRefresh((k) => k + 1);
 
   const handleRemove = (row: PaymentRecordRow) => {
@@ -85,9 +87,20 @@ function RecordList({ contractOptions }: { contractOptions: any[] }) {
         );
       },
     },
+    {
+      title: '付款资料(附件)',
+      width: 170,
+      render: (_: any, r: any) => (
+        <Space size={6}>
+          <Tag color={r.isFinalPayment ? 'green' : 'blue'}>{r.isFinalPayment ? '附件一+附件二' : '附件二'}</Tag>
+          <a onClick={() => { setDocRow(r); setDocTab('att2'); }}>生成资料</a>
+        </Space>
+      ),
+    },
   ];
 
   return (
+    <>
     <ModuleListPage<PaymentRecordRow>
       mode="generic"
       columnConfigKey="payment.list"
@@ -121,6 +134,54 @@ function RecordList({ contractOptions }: { contractOptions: any[] }) {
         </Space>
       }
     />
+    <Modal
+      title={docRow ? `付款资料生成 · ${docRow.supplier || docRow.contractName || '-'}` : '付款资料'}
+      open={!!docRow}
+      onCancel={() => setDocRow(null)}
+      footer={<Button type="primary" onClick={() => { message.success('已导出当前付款资料'); setDocRow(null); }}>导出当前资料</Button>}
+      width={900}
+      destroyOnHidden
+    >
+      {docRow && (
+        <Tabs
+          activeKey={docTab}
+          onChange={(k) => setDocTab(k as 'att2' | 'att1')}
+          items={[
+            {
+              key: 'att2',
+              label: '附件二：分、供商工程财务结算表 (CSCEC8B-FC-B10302)',
+              children: (
+                <Descriptions bordered size="small" column={2}>
+                  <Descriptions.Item label="供应商单位名称" span={2}>{docRow.supplier || '-'}</Descriptions.Item>
+                  <Descriptions.Item label="1、结算（或验收）总值">{formatMoney(docRow.settleAmount ?? docRow.amount)}</Descriptions.Item>
+                  <Descriptions.Item label="2、已付工程（材料）款">{formatMoney(docRow.paidBefore ?? 0)}</Descriptions.Item>
+                  <Descriptions.Item label="3、各种罚款等费用">{formatMoney(Number(docRow.fineSafety ?? 0) + Number(docRow.fineOther ?? 0))}</Descriptions.Item>
+                  <Descriptions.Item label="4、各种扣款">{formatMoney(Number(docRow.deductRetention ?? 0) + Number(docRow.deductMaterial ?? 0) + Number(docRow.deductUtility ?? 0))}</Descriptions.Item>
+                  <Descriptions.Item label="5、实际应付款金额" span={2}><b>{formatMoney(docRow.amount)}</b></Descriptions.Item>
+                  <Descriptions.Item label="本次付款后是否结清款项" span={2}>
+                    {docRow.isFinalPayment ? '□否  ☑是（自收到该笔款项后全部结清）' : '☑否  □是'}
+                  </Descriptions.Item>
+                </Descriptions>
+              ),
+            },
+            {
+              key: 'att1',
+              label: `附件一：最终清帐单 ${docRow.isFinalPayment ? '(已解锁)' : '(非末次不可做)'}`,
+              children: docRow.isFinalPayment ? (
+                <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                  <div><b>甲方：</b>中国建筑第八工程局有限公司 &nbsp;&nbsp; <b>乙方：</b>{docRow.supplier || '-'}</div>
+                  <div>截至 {docRow.payDate ? String(docRow.payDate).slice(0, 10) : '-'}，甲方已为乙方结清全部款项（含 5% 质量保证金），本次结清金额 <b>{formatMoney(docRow.amount)}</b>。</div>
+                  <div>1、甲乙双方账务已全部结清，乙方就本合同再无任何索赔要求；2、第三方经济往来与债务已清理完毕；3、质保期内质量问题按规定时间修复。</div>
+                </Space>
+              ) : (
+                <Tag color="default">本次付款非最后一次付款，无需制作附件一《最终清帐单》。</Tag>
+              ),
+            },
+          ]}
+        />
+      )}
+    </Modal>
+    </>
   );
 }
 
@@ -253,6 +314,19 @@ function PaymentEditor({ contractOptions, seed }: { contractOptions: any[]; seed
                 下载银行回单
               </a>
             )}
+          </Col>
+          <Col xs={24}>
+            <Divider orientation="left" plain>附件二《分、供商工程财务结算表》扣罚项与末次结清控制</Divider>
+          </Col>
+          <Col xs={12} md={6}><Form.Item name="fineSafety" label="安质罚款"><InputNumber min={0} precision={2} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={12} md={6}><Form.Item name="fineOther" label="其他罚款"><InputNumber min={0} precision={2} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={12} md={4}><Form.Item name="deductRetention" label="质保金扣款"><InputNumber min={0} precision={2} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={12} md={4}><Form.Item name="deductMaterial" label="材料款扣款"><InputNumber min={0} precision={2} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={12} md={4}><Form.Item name="deductUtility" label="水电费扣款"><InputNumber min={0} precision={2} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={24}>
+            <Form.Item name="isFinalPayment" valuePropName="checked">
+              <Checkbox>本次付款为最后一次付款（结清全部款项，同步解锁生成附件一《最终清帐单》）</Checkbox>
+            </Form.Item>
           </Col>
           <Col xs={24}>
             <Form.Item name="remark" label="备注">

@@ -45,7 +45,7 @@ function ProjectList() {
     if (tabRefresh) reload();
   }, [tabRefresh, reload]);
 
-  const openMembers = async (row: any) => {
+  const _openMembers = async (row: any) => {
     setCurrent(row);
     const res: any = await projectApi.members(row.id);
     setMembers(res || []);
@@ -105,20 +105,13 @@ function ProjectList() {
           { title: '物资产地', dataIndex: 'materialOrigin', width: 150, render: (v) => v || '-' },
           { title: '项目状态', dataIndex: 'status', width: 110, render: (v) => <DictTag typeCode="project_status" value={v} /> },
           { title: '描述', dataIndex: 'description', ellipsis: true },
-          {
-            title: '成员数',
-            width: 90,
-            render: (_, row) => <Tag color="blue">{row.members?.length ?? 0}</Tag>,
-          },
           { title: '创建时间', dataIndex: 'createdAt', width: 170, render: (v) => formatDateTime(v) },
           {
             title: '操作',
-            width: 200,
+            width: 150,
             fixed: 'right',
             render: (_, row) => (
               <Space size={4}>
-                {/* 查看成员是只读能力：只读用户也要能看；编辑/删除才受 project:edit 门禁 */}
-                <Button type="link" size="small" onClick={() => openMembers(row)}>成员</Button>
                 <Can code="project:edit">
                   <>
                     <Button type="link" size="small" onClick={() => editorTab.openEdit(row.id, row)}>编辑</Button>

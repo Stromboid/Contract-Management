@@ -19,7 +19,13 @@ pub fn list_resources_value() -> Value {
 
 pub async fn list_resources_with_dicts(client: &CmsClient) -> Value {
     let mut base = list_resources_value();
-    let codes = client.dict_types("resources/list").await;
+    let codes = match client.dict_types("resources/list").await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[cms-mcp] dict_types failed: {}", e);
+            Vec::new()
+        }
+    };
     if let Some(arr) = base.get_mut("resources").and_then(|r| r.as_array_mut()) {
         for code in codes {
             arr.push(json!({

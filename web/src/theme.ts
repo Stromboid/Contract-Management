@@ -23,57 +23,54 @@ import type { ThemeConfig } from 'antd';
 /* ---------------- 色板（文档 token → 本项目常量） ---------------- */
 
 export const palette = {
-  /** 主色：珊瑚（Anthropic 的招牌暖色；营销站用于 CTA 与 callout） */
-  primary: '#cc785c',
-  /** 主色按下/深一档：小字链接与强调文字用（对比度更稳） */
-  primaryActive: '#a9583e',
-  /** 主色禁用态（奶油化的灰） */
-  primaryDisabled: '#e6dfd8',
+  /** 主色：深青（V32 定稿主色） */
+  primary: '#0F766E',
+  /** 主色按下/深一档：小字链接与强调文字用 */
+  primaryActive: '#0D655E',
+  /** 主色禁用态 */
+  primaryDisabled: '#CFCAC0',
 
-  /** 页面底：暖奶油（**不是纯白**，这是整套视觉的根基） */
-  canvas: '#faf9f5',
+  /** 页面底：暖灰画布（V32 Scheme C 配色） */
+  canvas: '#F6F5F0',
   /** 浅带底（分区块、次级容器） */
-  surfaceSoft: '#f5f0e8',
-  /** 内容卡底（比 canvas 深一档） */
-  surfaceCard: '#efe9de',
-  /** 最强奶油（选中态、强调带） */
-  surfaceCreamStrong: '#e8e0d2',
-  /** 深墨面（侧栏 + 顶栏；营销站里用于产品截图卡与页脚） */
-  surfaceDark: '#181715',
-  surfaceDarkElevated: '#252320',
-  surfaceDarkSoft: '#1f1e1b',
+  surfaceSoft: '#FAF9F5',
+  /** 内容卡底（选中态/强调带） */
+  surfaceCard: '#EFEDE6',
+  /** 最强奶油 */
+  surfaceCreamStrong: '#E4E1D8',
+  /** 深墨面（用于强调浮层/命令面板） */
+  surfaceDark: '#14181F',
+  surfaceDarkElevated: '#1E242E',
+  surfaceDarkSoft: '#191E27',
 
-  /** 分隔线：与奶油底同族的暖灰，靠"一级高度差"分层而不是画墨线 */
-  hairline: '#e6dfd8',
-  hairlineSoft: '#ebe6df',
+  /** 分隔线：暖灰细线 */
+  hairline: '#E4E1D8',
+  hairlineSoft: '#EDEAE2',
 
   /** 文字阶梯 */
-  ink: '#141413',
-  bodyStrong: '#252523',
-  body: '#3d3d3a',
-  muted: '#6c6a64',
-  mutedSoft: '#8e8b82',
+  ink: '#14181F',
+  bodyStrong: '#1E242E',
+  body: '#14181F',
+  muted: '#5A6270',
+  mutedSoft: '#8C93A0',
   /** 深色面上的文字 */
   onPrimary: '#ffffff',
-  onDark: '#faf9f5',
-  onDarkSoft: '#a09d96',
+  onDark: '#FAF9F5',
+  onDarkSoft: '#9CA3AF',
 
   /** 语义色 */
-  success: '#5db872',
-  warning: '#d4a017',
-  error: '#c64545',
-  /** 信息 / 进行中（**取代原来"蓝 = 进行中"**） */
-  accentTeal: '#5db8a6',
-  /** 待处理 / 编辑中（暖琥珀，取代 gold/orange） */
-  accentAmber: '#e8a55a',
+  success: '#047857',
+  warning: '#B45309',
+  error: '#B91C1C',
+  /** 信息 / 进行中 */
+  accentTeal: '#0F766E',
+  /** 待处理 / 编辑中 */
+  accentAmber: '#B45309',
 
-  /**
-   * **文档纸张**（合同正文/条款/委托书等「所见即所得」预览区的底色）。
-   * 刻意**不随主题变**：预览的是要打印/导出的纸质文档，屏幕主题是奶油还是纯白都不该改变它。
-   */
+  /** 纯白卡片与文档纸张 */
   paper: '#ffffff',
-  /** 纸张内的表头底色（与 Word 导出模板保持一致，见 utils/docExport.ts） */
-  paperHead: '#f2f2f2',
+  /** 纸张内的表头底色 */
+  paperHead: '#F6F5F0',
 } as const;
 
 /* ---------------- 字体 ---------------- */
@@ -122,13 +119,13 @@ export const pageCardPadding = { desktop: 20, tablet: 12, mobile: 8 } as const;
  * `fg`/`bg`/`border` 三件套都按"暖色系 + 小字可读"挑选（fg 对 bg 对比度 ≥ 4.5:1）。
  */
 export const TONES = {
-  neutral: { bg: '#f5f0e8', fg: '#3d3d3a', border: '#e6dfd8' },
-  teal: { bg: '#e7f4f1', fg: '#2c6f61', border: '#cbe7e0' },
-  amber: { bg: '#fbf1e0', fg: '#7d5a0e', border: '#f0dfc2' },
-  success: { bg: '#e8f4ea', fg: '#2c6b41', border: '#cde6d4' },
-  error: { bg: '#fbeae9', fg: '#9c3232', border: '#f0cfcc' },
-  coral: { bg: '#f9ece7', fg: '#a9583e', border: '#efd8cf' },
-  dark: { bg: '#252320', fg: '#faf9f5', border: '#252320' },
+  neutral: { bg: '#EFEDE6', fg: '#5A6270', border: '#E4E1D8' },
+  teal: { bg: '#ECFDF5', fg: '#0F766E', border: '#CCFBF1' },
+  amber: { bg: '#FFFBEB', fg: '#B45309', border: '#FDE68A' },
+  success: { bg: '#ECFDF5', fg: '#047857', border: '#A7F3D0' },
+  error: { bg: '#FEF2F2', fg: '#B91C1C', border: '#FECACA' },
+  coral: { bg: '#EFF6FF', fg: '#1D4ED8', border: '#BFDBFE' },
+  dark: { bg: '#14181F', fg: '#FAF9F5', border: '#14181F' },
 } as const;
 
 export type ToneKey = keyof typeof TONES;
@@ -199,8 +196,8 @@ export const antdTheme: ThemeConfig = {
     colorSplit: palette.hairlineSoft,
 
     colorBgLayout: palette.canvas,
-    colorBgContainer: palette.canvas,
-    colorBgElevated: palette.canvas,
+    colorBgContainer: palette.paper,
+    colorBgElevated: palette.paper,
     colorBgSpotlight: palette.surfaceDark,
 
     borderRadius: radius.md,
@@ -208,54 +205,56 @@ export const antdTheme: ThemeConfig = {
     borderRadiusSM: radius.sm,
 
     fontFamily: font.sans,
-    fontSize: 14,
-    controlHeight: 40,
+    fontSize: 13.5,
+    controlHeight: 38,
 
-    // "color-block first, shadow rare"：默认去阴影，只在浮层留一层极浅的
-    boxShadow: 'none',
-    boxShadowSecondary: '0 1px 3px rgba(20, 20, 19, 0.08)',
+    boxShadow: '0 1px 2px rgba(20, 24, 31, 0.04)',
+    boxShadowSecondary: '0 4px 16px rgba(20, 24, 31, 0.07)',
     boxShadowTertiary: 'none',
   },
   components: {
     Layout: {
-      headerBg: palette.surfaceDark,
-      headerHeight: 64,
-      headerPadding: '0 16px',
+      headerBg: palette.paper,
+      headerHeight: 60,
+      headerPadding: '0 28px',
       bodyBg: palette.canvas,
-      siderBg: palette.surfaceDark,
+      siderBg: palette.paper,
     },
     Menu: {
-      darkItemBg: palette.surfaceDark,
-      darkSubMenuItemBg: palette.surfaceDarkSoft,
-      darkItemSelectedBg: palette.surfaceDarkElevated,
-      darkItemColor: palette.onDarkSoft,
-      darkItemSelectedColor: palette.onDark,
-      darkItemHoverColor: palette.onDark,
-      darkItemHoverBg: palette.surfaceDarkSoft,
-      itemBorderRadius: radius.sm,
-      itemMarginInline: 8,
+      itemBg: palette.paper,
+      subMenuItemBg: palette.paper,
+      itemSelectedBg: '#ECFDF5',
+      itemSelectedColor: '#0F766E',
+      itemColor: palette.muted,
+      itemHoverColor: palette.ink,
+      itemHoverBg: palette.canvas,
+      itemBorderRadius: radius.md,
+      itemMarginInline: 10,
     },
     Table: {
-      headerBg: palette.surfaceCard,
-      headerColor: palette.ink,
+      headerBg: palette.canvas,
+      headerColor: palette.muted,
       headerSplitColor: 'transparent',
       rowHoverBg: palette.surfaceSoft,
       borderColor: palette.hairline,
-      cellPaddingBlock: 8,
-      cellPaddingInline: 12,
+      cellPaddingBlock: 13,
+      cellPaddingInline: 16,
     },
     Card: {
-      colorBgContainer: palette.canvas,
+      colorBgContainer: palette.paper,
       borderRadiusLG: radius.lg,
       paddingLG: pageCardPadding.desktop,
-      headerFontSize: 16,
-      boxShadowTertiary: 'none',
+      headerFontSize: 15,
+      boxShadowTertiary: '0 1px 2px rgba(20, 24, 31, 0.04)',
     },
     Modal: {
-      contentBg: palette.canvas,
-      headerBg: palette.canvas,
-      titleFontSize: 18,
+      contentBg: palette.paper,
+      headerBg: palette.paper,
+      titleFontSize: 17,
       borderRadiusLG: radius.lg,
+    },
+    Drawer: {
+      colorBgElevated: palette.paper,
     },
     Button: {
       borderRadius: radius.md,
@@ -265,24 +264,24 @@ export const antdTheme: ThemeConfig = {
       dangerShadow: 'none',
     },
     Input: {
-      colorBgContainer: palette.canvas,
+      colorBgContainer: palette.paper,
       borderRadius: radius.md,
-      activeShadow: `0 0 0 3px rgba(204, 120, 92, 0.15)`,
+      activeShadow: '0 0 0 3px rgba(15, 118, 110, 0.14)',
     },
     Select: {
-      colorBgContainer: palette.canvas,
-      optionSelectedBg: palette.surfaceCard,
+      colorBgContainer: palette.paper,
+      optionSelectedBg: '#ECFDF5',
     },
-    Tag: { borderRadiusSM: radius.pill },
+    Tag: { borderRadiusSM: radius.sm },
     Tabs: {
       itemColor: palette.muted,
-      itemSelectedColor: palette.ink,
+      itemSelectedColor: palette.primary,
       itemHoverColor: palette.ink,
       inkBarColor: palette.primary,
     },
-    Pagination: { itemActiveBg: palette.surfaceCard },
-    Descriptions: { labelBg: palette.surfaceSoft },
-    Statistic: { titleFontSize: 13 },
-    Segmented: { itemSelectedBg: palette.surfaceCard, itemColor: palette.muted },
+    Pagination: { itemActiveBg: '#ECFDF5' },
+    Descriptions: { labelBg: palette.canvas },
+    Statistic: { titleFontSize: 12.5 },
+    Segmented: { itemSelectedBg: palette.paper, itemColor: palette.muted },
   },
 };
