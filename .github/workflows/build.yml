@@ -271,8 +271,8 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        # fork PR 的 GITHUB_TOKEN 无 packages: write，登录会失败
-        if: github.event_name != 'pull_request'
+        # 仅打 v* 正式版标签或手动触发时登录并推送，日常 main 合入/PR 仅验证构建
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -286,9 +286,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ steps.repo.outputs.owner }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
-            type=sha,format=long,prefix=sha-,enable=true
             type=semver,pattern={{version}}
-            type=ref,event=pr
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -296,8 +294,8 @@ jobs:
           context: .
           file: ./deploy/single/Dockerfile.single
           platforms: linux/amd64
-          # PR 只验证镜像可构建成功，不推送
-          push: ${{ github.event_name != 'pull_request' }}
+          # 仅 v* 正式版或手动触发时推送到 ghcr.io；日常 main/PR 仅校验可构建性
+          push: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
           provenance: false
           sbom: false
           tags: ${{ steps.meta.outputs.tags }}
