@@ -421,7 +421,7 @@ function TableInline({ baseList, baseLoading, onPick }: { baseList: any[]; baseL
  * seed = { contractId, editing: 行对象|null, picked: 基础物资|null }；保存后 closeEditor 刷新列表。
  */
 function MaterialRowEditor({ seed }: { seed: unknown }) {
-  const editorTab = useEditorTab(LIST_PATH);
+  useEditorTab(LIST_PATH);
   const s = (seed ?? {}) as { contractId?: string; editing?: any; picked?: any };
   const editing = s.editing ?? null;
   const [saving, setSaving] = useState(false);

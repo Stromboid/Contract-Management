@@ -32,7 +32,7 @@ const CLAUSE_FIELDS: { type: string; field: string }[] = [
 ];
 
 export function ContractEditor({ seed }: { seed: unknown }) {
-  const editorTab = useEditorTab(LIST_PATHS.contractLedger);
+  useEditorTab(LIST_PATHS.contractLedger);
   const [form] = Form.useForm();
   const [extForm] = Form.useForm();
   const [saving, setSaving] = useState(false);
