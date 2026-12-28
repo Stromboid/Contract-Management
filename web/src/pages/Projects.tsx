@@ -201,7 +201,7 @@ function ProjectList() {
 }
 
 function ProjectEditor({ seed }: { seed: unknown }) {
-  const editorTab = useEditorTab(LIST_PATH);
+  useEditorTab(LIST_PATH);
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);

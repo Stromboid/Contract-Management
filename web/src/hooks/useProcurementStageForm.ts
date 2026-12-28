@@ -8,7 +8,6 @@ import { useModuleDelete, moduleStatusOf, type ModuleListRow } from '@/component
 import { exportTaskModuleWord } from '@/utils/procurementTaskDocs';
 import { useEditorTab, useTabRefresh } from '@/hooks/useTabs';
 import { usePermission } from '@/hooks/usePermission';
-import { useTabsStore } from '@/store/tabs';
 import { editorTabKey } from '@/utils/tabs';
 
 /**
