@@ -3344,3 +3344,144 @@ async fn phase3_phase4_http_sync_and_first_bind_merge() {
     mock_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase5_pull_replace_backup_and_two_device_http_sync() {
+    use axum::{extract::State as AxumState, routing::{get, post}, Json as AxumJson, Router};
+    use std::sync::{Arc, Mutex};
+
+    let (app_a, store_a, dir_a, tok_a) = setup_app().await;
+    let dir_b = std::env::temp_dir().join(format!("cms-phase5-b-{}", uuid::Uuid::new_v4().simple()));
+    let store_b = cms_server::local::store::LocalStore::open(
+        &dir_b.join("cms-local.db"),
+        &dir_b.join("files"),
+        Some("device-b".into()),
+    )
+    .await
+    .unwrap();
+    let app_b = cms_server::build_local_router(store_b.clone());
+    let tok_b = login_as(&app_b, "admin", "admin123").await;
+
+    #[derive(Clone, Default)]
+    struct SharedCloud {
+        records: Arc<Mutex<Vec<Value>>>,
+    }
+    let cloud = SharedCloud::default();
+    let mock_router = Router::new()
+        .route(
+            "/api/auth/login",
+            post(|| async {
+                AxumJson(json!({
+                    "code": 0,
+                    "data": {
+                        "token": "mock-jwt-p5",
+                        "user": { "id": "cloud-u-p5", "username": "alice" },
+                        "projects": [{ "id": "local-default-project", "name": "Shared Proj" }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/sync/push",
+            post(|AxumState(st): AxumState<SharedCloud>, AxumJson(body): AxumJson<Value>| async move {
+                let mut applied = Vec::new();
+                if let Some(recs) = body.get("records").and_then(|v| v.as_array()) {
+                    let mut guard = st.records.lock().unwrap();
+                    for r in recs {
+                        let et = r.get("entityType").and_then(|v| v.as_str()).unwrap_or("");
+                        let eid = r.get("entityId").and_then(|v| v.as_str()).unwrap_or("");
+                        let ver = r.get("version").and_then(|v| v.as_i64()).unwrap_or(0).max(1);
+                        let mut stored = r.clone();
+                        if let Some(obj) = stored.as_object_mut() {
+                            obj.insert("version".into(), json!(ver));
+                            obj.insert("updatedAt".into(), json!(5000));
+                        }
+                        guard.retain(|x| {
+                            !(x.get("entityType").and_then(|v| v.as_str()) == Some(et)
+                                && x.get("entityId").and_then(|v| v.as_str()) == Some(eid))
+                        });
+                        guard.push(stored);
+                        applied.push(json!({ "entityType": et, "entityId": eid, "version": ver }));
+                    }
+                }
+                AxumJson(json!({ "code": 0, "data": { "applied": applied, "skipped": [], "conflicts": [] } }))
+            }),
+        )
+        .route(
+            "/api/sync/pull",
+            get(|AxumState(st): AxumState<SharedCloud>| async move {
+                let recs = st.records.lock().unwrap().clone();
+                AxumJson(json!({ "code": 0, "data": { "records": recs, "cursor": 5000 } }))
+            }),
+        )
+        .route(
+            "/api/sync/files/upload",
+            post(|| async { AxumJson(json!({ "code": 0, "data": [] })) }),
+        )
+        .with_state(cloud.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let url = format!("http://127.0.0.1:{}", addr.port());
+
+    // Device A creates a supplier and binds with MERGE_TO_CLOUD
+    let sup = store_a
+        .create_supplier(&json!({ "name": "DeviceA Supplier", "category": "SUPPLIER", "projectId": "local-default-project" }))
+        .await
+        .unwrap();
+    let (st, _) = json_req(
+        &app_a,
+        "POST",
+        "/api/local/cloud/login",
+        &tok_a,
+        None,
+        Some(json!({ "serverUrl": url, "username": "alice", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_req(
+        &app_a,
+        "POST",
+        "/api/local/cloud/bind",
+        &tok_a,
+        None,
+        Some(json!({ "strategy": "MERGE_TO_CLOUD", "cloudProjectId": "local-default-project" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Device B logs in and binds with PULL_CLOUD_REPLACE -> creates backup + pulls DeviceA Supplier
+    let (st, _) = json_req(
+        &app_b,
+        "POST",
+        "/api/local/cloud/login",
+        &tok_b,
+        None,
+        Some(json!({ "serverUrl": url, "username": "alice", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, resp) = json_req(
+        &app_b,
+        "POST",
+        "/api/local/cloud/bind",
+        &tok_b,
+        None,
+        Some(json!({ "strategy": "PULL_CLOUD_REPLACE", "cloudProjectId": "local-default-project" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PULL_CLOUD_REPLACE failed: {:?}", resp);
+    assert!(resp["data"]["backup"].is_object(), "expected auto backup before replace");
+    assert!(resp["data"]["report"]["pulled"].as_u64().unwrap_or(0) >= 1);
+
+    let pulled_sup = store_b.get_supplier(&sup.id).await.unwrap();
+    assert!(pulled_sup.is_some(), "Device B should have DeviceA Supplier after pull");
+    assert_eq!(pulled_sup.unwrap().name, "DeviceA Supplier");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
