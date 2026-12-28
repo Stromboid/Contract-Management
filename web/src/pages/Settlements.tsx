@@ -388,10 +388,16 @@ function SettlementEditor({ contractOptions, seed }: { contractOptions: any[]; s
 
   const submit = async () => {
     // 明细还在拉取时提交会让 items 为空 → 后端按空数组清空明细，必须挡住
-    if (detailLoading) return message.warning('明细正在加载，请稍候再保存');
+    if (detailLoading) {
+      message.warning('明细正在加载，请稍候再保存');
+      return false;
+    }
     const v = await form.validateFields();
     const invalid = items.find((r) => !r.materialBaseId);
-    if (invalid) return message.warning('明细行缺少物资，请补全或删除该行');
+    if (invalid) {
+      message.warning('明细行缺少物资，请补全或删除该行');
+      return false;
+    }
     const payload = {
       ...v,
       settleDate:formatDayOrNull(v.settleDate),
@@ -416,13 +422,15 @@ function SettlementEditor({ contractOptions, seed }: { contractOptions: any[]; s
     }
   };
 
+  const canEdit = usePermission('settlement:edit');
+
   return (
     <EditorTabPage
       listPath={ORDER_LIST_PATH}
       title={editing ? '编辑结算单' : '新增结算单'}
       saving={saving}
       dirty={dirty}
-      onSave={submit}
+      onSave={canEdit ? submit : undefined}
     >
       <Form form={form} layout="vertical" onValuesChange={() => setDirty(true)}>
         <Row gutter={16}>
@@ -787,13 +795,15 @@ function LedgerEditor({ contractOptions, seed }: { contractOptions: any[]; seed:
     }
   };
 
+  const canEdit = usePermission('settlement:edit');
+
   return (
     <EditorTabPage
       listPath={LEDGER_LIST_PATH}
       title={editing ? '编辑结算台账' : '新增结算台账'}
       saving={saving}
       dirty={dirty}
-      onSave={submit}
+      onSave={canEdit ? submit : undefined}
     >
       <Form form={form} layout="vertical" onValuesChange={() => setDirty(true)}>
         <Row gutter={16}>

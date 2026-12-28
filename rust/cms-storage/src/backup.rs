@@ -71,32 +71,41 @@ pub async fn backup_all(
         }
         all_rows.push((tname, json_rows));
     }
-    tx.commit().await.map_err(|e| format!("提交只读快照失败: {}", e))?;
-
-    // 若本机存在 pg_dump，额外保留一份 custom 格式物理备份；找不到 pg_dump 时返回明确告警（JSON 快照依然可完整恢复）。
+    // 若本机存在 pg_dump，在同一个 REPEATABLE READ 事务仍打开时通过 pg_export_snapshot() 导出一致性物理备份
     let mut extra_note = String::from("-- PostgreSQL logical snapshot: db-snapshot.json (由 cms-admin restore --restore-db 单事务恢复)\n");
     match (which_pg_dump(), std::env::var("DATABASE_URL")) {
         (Some(pg_dump), Ok(db_url)) => {
-            let out = tokio::process::Command::new(&pg_dump)
-                .arg("--format=custom")
+            let snap_id: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("导出 PostgreSQL 事务快照失败: {}", e))?;
+            let (safe_url, pg_pw) = split_pg_url_password(&db_url);
+            let mut cmd = tokio::process::Command::new(&pg_dump);
+            cmd.arg("--format=custom")
                 .arg("--no-owner")
                 .arg("--no-privileges")
+                .arg(format!("--snapshot={}", snap_id))
                 .arg("-f")
                 .arg(out_dir.join("db.pgdump"))
-                .arg(&db_url)
+                .arg(&safe_url);
+            if let Some(pw) = pg_pw {
+                cmd.env("PGPASSWORD", pw);
+            }
+            let out = cmd
                 .output()
                 .await
                 .map_err(|e| format!("调用 pg_dump 失败: {}", e))?;
             if !out.status.success() {
                 return Err(format!("pg_dump 执行失败: {}", String::from_utf8_lossy(&out.stderr)));
             }
-            extra_note.push_str("-- 同时已生成物理备份 db.pgdump\n");
+            extra_note.push_str("-- 同时已生成同快照点物理备份 db.pgdump\n");
         }
         (None, _) => {
             extra_note.push_str("-- WARN: 当前环境未安装 pg_dump，仅生成 db-snapshot.json 逻辑快照（可通过纯 Rust 事务恢复）\n");
         }
         _ => {}
     }
+    tx.commit().await.map_err(|e| format!("提交只读快照失败: {}", e))?;
     tokio::fs::write(out_dir.join(db_file_name), extra_note.as_bytes())
         .await
         .map_err(|e| format!("写入 db-dump.sql 失败: {}", e))?;
@@ -130,7 +139,7 @@ pub async fn backup_all(
             .sha256_of(&key)
             .await?
             .ok_or_else(|| format!("无法计算附件 SHA-256（对象不存在）: {}", key))?;
-        let dst = files_dir.join(&key);
+        let dst = crate::attachment::safe_join(&files_dir, &key)?;
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| format!("创建附件备份目录失败: {}", e))?;
         }
@@ -185,38 +194,105 @@ pub async fn restore_attachments(
         return Err("备份附件清单 SHA-256 与 backup-manifest.json 记录不符，备份包可能已被篡改，拒绝恢复".into());
     }
 
+    let attachments_root = backup_dir.join("attachments");
+    let mut restored_items: Vec<(String, String)> = Vec::new();
     for entry in &manifest.attachments {
-        let src = backup_dir.join("attachments").join(&entry.storage_key);
-        let exists = tokio::fs::try_exists(&src)
-            .await
-            .map_err(|e| format!("检查备份附件 {} 失败: {}", entry.storage_key, e))?;
+        let src = match crate::attachment::safe_join(&attachments_root, &entry.storage_key) {
+            Ok(p) => p,
+            Err(e) => {
+                rollback_restored_attachments(storage, meta, &restored_items).await;
+                return Err(e);
+            }
+        };
+        let exists = match tokio::fs::try_exists(&src).await {
+            Ok(v) => v,
+            Err(e) => {
+                rollback_restored_attachments(storage, meta, &restored_items).await;
+                return Err(format!("检查备份附件 {} 失败: {}", entry.storage_key, e));
+            }
+        };
         if !exists {
+            rollback_restored_attachments(storage, meta, &restored_items).await;
             return Err(format!("备份包缺失附件文件: {}", entry.storage_key));
         }
-        let (size, sha) = hash_local_file(&src).await?;
+        let (size, sha) = match hash_local_file(&src).await {
+            Ok(v) => v,
+            Err(e) => {
+                rollback_restored_attachments(storage, meta, &restored_items).await;
+                return Err(e);
+            }
+        };
         if size != entry.size_bytes || (!entry.sha256.is_empty() && sha != entry.sha256) {
+            rollback_restored_attachments(storage, meta, &restored_items).await;
             return Err(format!("备份包内附件 checksum 不匹配: {}", entry.storage_key));
         }
+        match meta.has_committed_storage_key(&entry.storage_key).await {
+            Ok(true) => {
+                rollback_restored_attachments(storage, meta, &restored_items).await;
+                return Err(format!("目标存储中已存在同 key 的已提交附件，拒绝覆盖: {}", entry.storage_key));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                rollback_restored_attachments(storage, meta, &restored_items).await;
+                return Err(e);
+            }
+        }
         let staging = format!(".staging/restore-{}", uuid::Uuid::new_v4().simple());
-        storage.stage_from_file(&staging, &src).await?;
-        storage.promote(&staging, &entry.storage_key).await?;
-        meta.insert_pending(
-            &uuid::Uuid::new_v4().to_string(),
-            &entry.storage_key,
-            &staging,
-            storage.driver_name(),
-            entry.size_bytes,
-            &entry.sha256,
-            PendingBlobMeta {
-                original_name: Some(&entry.storage_key),
-                ..Default::default()
-            },
-        )
-        .await?;
-        meta.mark_committed_by_key(&entry.storage_key).await?;
+        let final_sha = if entry.sha256.is_empty() { sha.as_str() } else { entry.sha256.as_str() };
+        if let Err(e) = storage.stage_from_file(&staging, &src).await {
+            rollback_restored_attachments(storage, meta, &restored_items).await;
+            return Err(e);
+        }
+        let row_id = uuid::Uuid::new_v4().to_string();
+        if let Err(e) = meta
+            .insert_pending(
+                &row_id,
+                &entry.storage_key,
+                &staging,
+                storage.driver_name(),
+                entry.size_bytes,
+                final_sha,
+                PendingBlobMeta {
+                    original_name: Some(&entry.storage_key),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            let _ = storage.delete(&staging).await;
+            rollback_restored_attachments(storage, meta, &restored_items).await;
+            return Err(e);
+        }
+        if let Err(e) = storage.promote(&staging, &entry.storage_key).await {
+            let _ = meta.mark_orphan_or_delete_row(&row_id).await;
+            let _ = storage.delete(&staging).await;
+            rollback_restored_attachments(storage, meta, &restored_items).await;
+            return Err(e);
+        }
+        if let Err(e) = meta
+            .mark_restored_committed(&entry.storage_key, entry.size_bytes, final_sha)
+            .await
+        {
+            let _ = storage.delete(&entry.storage_key).await;
+            let _ = meta.mark_orphan_or_delete_row(&row_id).await;
+            rollback_restored_attachments(storage, meta, &restored_items).await;
+            return Err(e);
+        }
+        restored_items.push((row_id, entry.storage_key.clone()));
     }
 
     meta.verify(storage, true).await
+}
+
+async fn rollback_restored_attachments(
+    storage: &dyn AttachmentStorage,
+    meta: &MetaDb,
+    items: &[(String, String)],
+) {
+    for (row_id, key) in items.iter().rev() {
+        let _ = storage.delete(key).await;
+        let _ = meta.delete_restored_row_by_id(row_id).await;
+    }
 }
 
 /// 使用备份包内的 `db-snapshot.json`（经 `db_sha256` 强校验）在单事务内原子恢复业务数据库。
@@ -266,15 +342,26 @@ pub async fn restore_db_from_snapshot(pool: &PgPool, backup_dir: &Path) -> Resul
             .join(", ");
         sqlx::query(&format!("TRUNCATE TABLE {} RESTART IDENTITY CASCADE", list_sql))
             .execute(&mut *conn).await.map_err(|e| format!("TRUNCATE 目标表失败: {}", e))?;
+        if valid_tables.iter().any(|t| t == "cms_attachment_blobs") {
+            sqlx::query("DELETE FROM cms_attachment_blobs")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("清空附件元数据表失败: {}", e))?;
+        }
 
         let mut total_inserted = 0usize;
         for (tname, table_rows) in &rows {
             if !target_tables.contains(tname) || table_rows.is_empty() {
                 continue;
             }
-            // 获取表列顺序，逐行按列参数化写入（按 JSON 类型与列类型匹配绑定）
+            // 获取表列顺序，逐行按列参数化写入（使用 format_type 兼容 enum / array 等自定义类型）
             let cols: Vec<(String, String)> = sqlx::query_as(
-                r#"SELECT column_name, data_type FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position"#,
+                r#"SELECT a.attname::text AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+                   FROM pg_catalog.pg_attribute a
+                   JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'public' AND c.relname = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                   ORDER BY a.attnum"#,
             )
             .bind(tname)
             .fetch_all(&mut *conn)
@@ -325,14 +412,76 @@ fn push_pg_json_value<'a>(
         qb.push("NULL");
         return;
     }
-    // 通过参数绑定文本后显式转换类型（安全且兼容 JSON 数字/字符串混合表达）
-    let text = match v {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
+    let text = if dtype == "json" || dtype == "jsonb" {
+        serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+    } else if dtype.ends_with("[]") {
+        if let Some(arr) = v.as_array() {
+            let mut lit = String::from("{");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    lit.push(',');
+                }
+                if item.is_null() {
+                    lit.push_str("NULL");
+                } else {
+                    let s = match item {
+                        serde_json::Value::String(st) => st.clone(),
+                        other => other.to_string(),
+                    };
+                    lit.push('"');
+                    for ch in s.chars() {
+                        if ch == '\\' || ch == '"' {
+                            lit.push('\\');
+                        }
+                        lit.push(ch);
+                    }
+                    lit.push('"');
+                }
+            }
+            lit.push('}');
+            lit
+        } else {
+            match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }
+        }
+    } else {
+        match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
     };
     qb.push("CAST(");
     qb.push_bind(text);
     qb.push(format!(" AS {})", dtype));
+}
+
+pub fn split_pg_url_password(db_url: &str) -> (String, Option<String>) {
+    let Some(scheme_end) = db_url.find("://") else {
+        return (db_url.to_string(), None);
+    };
+    let rest = &db_url[scheme_end + 3..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth_and_host = &rest[..auth_end];
+    let Some(at_pos) = auth_and_host.rfind('@') else {
+        return (db_url.to_string(), None);
+    };
+    let userinfo = &auth_and_host[..at_pos];
+    let Some(colon_pos) = userinfo.find(':') else {
+        return (db_url.to_string(), None);
+    };
+    let pw = &userinfo[colon_pos + 1..];
+    if pw.is_empty() {
+        return (db_url.to_string(), None);
+    }
+    let clean = format!(
+        "{}{}{}",
+        &db_url[..scheme_end + 3],
+        &userinfo[..colon_pos],
+        &rest[at_pos..]
+    );
+    (clean, Some(pw.to_string()))
 }
 
 fn which_pg_dump() -> Option<PathBuf> {

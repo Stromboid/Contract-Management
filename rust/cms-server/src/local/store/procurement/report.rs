@@ -119,6 +119,7 @@ impl LocalStore {
         let open_time = parse_date_ms(input.get("openTime"))?;
         let dump = |k: &str| input.get(k).and_then(|v| serde_json::to_string(v).ok());
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO procurement_result_reports (
                 id, project_id, task_id, unit_count, open_time, open_place, review_members,
@@ -155,15 +156,57 @@ impl LocalStore {
         .bind(dump("candidates"))
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
         // Sync suppliers JSON into procurement_bidders if provided
         if let Some(sups) = input.get("suppliers").and_then(|v| v.as_array()) {
-            self.sync_bidders_from_suppliers(&task.project_id, task_id, sups)
+            Self::sync_bidders_from_suppliers_conn(&mut *tx, &task.project_id, task_id, sups)
                 .await?;
         }
+        // Sync candidates (WON + finalPreTaxTotal) into procurement_bidders
+        if let Some(cands) = input.get("candidates").and_then(|v| v.as_array()) {
+            let mut won_names: std::collections::HashMap<String, Option<f64>> = std::collections::HashMap::new();
+            for c in cands {
+                if let Some(cname) = opt_str(c, &["name", "bidderName", "unitName"]) {
+                    let price = c.get("finalPreTaxPrice")
+                        .or_else(|| c.get("finalPreTaxTotal"))
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| cms_calc::calc_num(s))));
+                    won_names.insert(cname, price);
+                }
+            }
+            let bidders = sqlx::query("SELECT id, bidder_name, status, passed_first FROM procurement_bidders WHERE task_id = ? AND deleted = 0")
+                .bind(task_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            for b in bidders {
+                let bid: String = b.try_get("id").unwrap_or_default();
+                let bname: String = b.try_get("bidder_name").unwrap_or_default();
+                let cur_st: Option<String> = b.try_get("status").ok().flatten();
+                let passed_first: Option<String> = b.try_get("passed_first").ok().flatten();
+                if let Some(price_opt) = won_names.get(&bname) {
+                    sqlx::query("UPDATE procurement_bidders SET status = 'WON', final_pre_tax_total = COALESCE(?, final_pre_tax_total), version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
+                        .bind(*price_opt)
+                        .bind(now)
+                        .bind(&bid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                } else if cur_st.as_deref() == Some("WON") {
+                    let not_won = bidder_status_when_not_won(passed_first.as_deref());
+                    sqlx::query("UPDATE procurement_bidders SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
+                        .bind(not_won)
+                        .bind(now)
+                        .bind(&bid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                }
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
 
         let row = sqlx::query("SELECT * FROM procurement_result_reports WHERE task_id = ? AND deleted = 0")
             .bind(task_id)
@@ -174,8 +217,8 @@ impl LocalStore {
         Ok(serde_json::to_value(row_to_result_report(&row)).unwrap_or(Value::Null))
     }
 
-    pub(super) async fn sync_bidders_from_suppliers(
-        &self,
+    pub(super) async fn sync_bidders_from_suppliers_conn(
+        conn: &mut sqlx::SqliteConnection,
         project_id: &str,
         task_id: &str,
         sups: &[Value],
@@ -189,7 +232,7 @@ impl LocalStore {
                 "SELECT id FROM suppliers WHERE name = ? AND deleted = 0 LIMIT 1",
             )
             .bind(&name)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .ok()
             .flatten();
@@ -231,7 +274,7 @@ impl LocalStore {
             .bind(status)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(db_err)?;
         }
@@ -327,63 +370,68 @@ impl LocalStore {
             .position(|(k, _, _)| *k == "RESULT_REPORT")
             .ok_or_else(|| DomainError::BadRequest("当前任务不包含成交报告阶段".into()))?
             as i64;
-        if task.stage < report_idx {
-            return Err(DomainError::BadRequest("当前尚未进入成交报告阶段".into()));
+        if task.stage <= report_idx {
+            return Err(DomainError::BadRequest("成交报告尚未发布，无需退回".into()));
         }
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let non_draft: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM contracts WHERE task_id = ? AND deleted = 0 AND COALESCE(status,'DRAFT') <> 'DRAFT'",
         )
         .bind(task_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .unwrap_or(0);
+        .map_err(db_err)?;
         if non_draft > 0 {
             return Err(DomainError::BadRequest(
                 "已存在非草稿状态的关联合同，不可退回成交报告".into(),
             ));
         }
 
-        let now = now_ms();
         let draft_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM contracts WHERE task_id = ? AND deleted = 0",
+            "SELECT id FROM contracts WHERE task_id = ? AND deleted = 0 AND COALESCE(status,'DRAFT') = 'DRAFT'",
         )
         .bind(task_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .unwrap_or_default();
+        .map_err(db_err)?;
         for cid in draft_ids {
-            let _ = sqlx::query("DELETE FROM contract_draft_materials WHERE contract_id = ?")
+            sqlx::query("DELETE FROM contract_draft_materials WHERE contract_id = ?")
                 .bind(&cid)
-                .execute(&self.pool)
-                .await;
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
-        let _ = sqlx::query("DELETE FROM contracts WHERE task_id = ? AND deleted = 0")
-            .bind(task_id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query(
+        sqlx::query(
+            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE task_id = ? AND deleted = 0 AND COALESCE(status,'DRAFT') = 'DRAFT'",
+        )
+        .bind(now)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
             "UPDATE procurement_result_reports SET published_at = NULL, updated_at = ? WHERE task_id = ?",
         )
         .bind(now)
         .bind(task_id)
-        .execute(&self.pool)
-        .await;
-        let _ = sqlx::query(
-            "UPDATE procurement_price_compares SET published_at = NULL, updated_at = ? WHERE task_id = ?",
-        )
-        .bind(now)
-        .bind(task_id)
-        .execute(&self.pool)
-        .await;
-        sqlx::query(
-            "UPDATE procurement_tasks SET stage = ?, status = 'RESULT_EDITING', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let res = sqlx::query(
+            "UPDATE procurement_tasks SET stage = ?, status = 'RESULT_EDITING', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(report_idx)
         .bind(now)
         .bind(task_id)
-        .execute(&self.pool)
+        .bind(task.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购任务已被他人修改，请刷新后重试".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_task_detail(task_id).await
     }
@@ -418,6 +466,7 @@ impl LocalStore {
             .await?
             .ok_or_else(|| DomainError::NotFound("采购任务不存在".into()))?;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for b in bidders_input {
             let id = opt_str(b, &["id"]);
             let bidder_name = opt_str(b, &["bidderName"]);
@@ -425,14 +474,14 @@ impl LocalStore {
                 sqlx::query("SELECT * FROM procurement_bidders WHERE id = ? AND task_id = ? AND deleted = 0")
                     .bind(bid)
                     .bind(task_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *tx)
                     .await
                     .map_err(db_err)?
             } else if let Some(ref bn) = bidder_name {
                 sqlx::query("SELECT * FROM procurement_bidders WHERE bidder_name = ? AND task_id = ? AND deleted = 0")
                     .bind(bn)
                     .bind(task_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *tx)
                     .await
                     .map_err(db_err)?
             } else {
@@ -463,7 +512,7 @@ impl LocalStore {
                 .bind(if b.get("remark").is_some() { opt_str(b, &["remark"]) } else { Some(ex.remark) })
                 .bind(now)
                 .bind(&ex.id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             } else if let Some(bn) = bidder_name {
@@ -499,11 +548,12 @@ impl LocalStore {
                 .bind(opt_str(b, &["remark"]))
                 .bind(now)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
         }
+        tx.commit().await.map_err(db_err)?;
         self.get_bidders(task_id).await
     }
 
@@ -517,18 +567,35 @@ impl LocalStore {
             .await?
             .ok_or_else(|| DomainError::NotFound("采购任务不存在".into()))?;
         let now = now_ms();
-        sqlx::query("DELETE FROM procurement_evaluations WHERE task_id = ?")
-            .bind(task_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let mut prepared = Vec::with_capacity(evaluations.len());
         for e in evaluations {
             let bidder_id = opt_str(e, &["bidderId"])
                 .ok_or_else(|| DomainError::BadRequest("bidderId 不能为空".into()))?;
+            let bidder_ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM procurement_bidders WHERE id = ? AND task_id = ? AND deleted = 0",
+            )
+            .bind(&bidder_id)
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if bidder_ok.is_none() {
+                return Err(DomainError::BadRequest("关联投标单位不存在或不属于当前采购任务".into()));
+            }
             let evaluator = opt_str(e, &["evaluator"])
                 .ok_or_else(|| DomainError::BadRequest("evaluator 不能为空".into()))?;
-            let eid = Uuid::new_v4().simple().to_string();
             let eval_at = parse_date_ms(e.get("evaluatedAt"))?;
+            prepared.push((bidder_id, evaluator, eval_at, e));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("DELETE FROM procurement_evaluations WHERE task_id = ?")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        for (bidder_id, evaluator, eval_at, e) in prepared {
+            let eid = Uuid::new_v4().simple().to_string();
             sqlx::query(
                 r#"INSERT INTO procurement_evaluations (
                     id, project_id, task_id, bidder_id, evaluator, score, rank,
@@ -547,10 +614,11 @@ impl LocalStore {
             .bind(eval_at)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         self.get_bidders(task_id).await
     }
 

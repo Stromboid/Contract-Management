@@ -4,6 +4,7 @@ import { message } from '@/utils/antdStatic';
 import { DeleteOutlined, SaveOutlined, PlusOutlined } from '@ant-design/icons';
 import { contractApi } from '@/api/business';
 import { dictApi } from '@/api/dict';
+import { usePermission } from '@/hooks/usePermission';
 import { calcPriceWithTax, calcTotalWithTax as calcTotal } from '../../utils/calcWasm.ts';
 import { formatAmount } from '@/utils/money';
 
@@ -26,9 +27,12 @@ export function ContractItemTab({
   contractTaxPct?: number | null;
   onDirty?: () => void;
 }) {
+  const canEdit = usePermission('contract:edit');
   const [rows, setRows] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deriving, setDeriving] = useState(false);
+  const loadSeqRef = useRef(0);
   const [poolIds, setPoolIds] = useState<any[]>([]); // 物料编码清单（用于派生勾选）
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]); // 派生勾选项
   const [deriveOpen, setDeriveOpen] = useState(false);
@@ -48,16 +52,18 @@ export function ContractItemTab({
 
   const load = useCallback(async () => {
     if (!contractId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [list, pool]: any[] = await Promise.all([
         contractApi.draftList(contractId),
         contractApi.poolList(contractId),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setRows(Array.isArray(list) ? list : list?.list || []);
       setPoolIds(Array.isArray(pool) ? pool : pool?.list || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [contractId]);
 
@@ -110,11 +116,17 @@ export function ContractItemTab({
 
   const handleDerive = async () => {
     if (!selectedRowKeys.length) return message.warning('请勾选要添加的物料');
-    const res: any = await contractApi.draftDerive(contractId, selectedRowKeys);
-    message.success(`已添加 ${res?.added ?? 0} 行${res?.skipped ? `，跳过已存在 ${res.skipped} 行` : ''}`);
-    setDeriveOpen(false);
-    setSelectedRowKeys([]);
-    load();
+    if (deriving) return;
+    setDeriving(true);
+    try {
+      const res: any = await contractApi.draftDerive(contractId, selectedRowKeys);
+      message.success(`已添加 ${res?.added ?? 0} 行${res?.skipped ? `，跳过已存在 ${res.skipped} 行` : ''}`);
+      setDeriveOpen(false);
+      setSelectedRowKeys([]);
+      load();
+    } finally {
+      setDeriving(false);
+    }
   };
 
   const handleRemove = async (id: string) => {
@@ -143,12 +155,16 @@ export function ContractItemTab({
         />
       )}
       <Space wrap>
-        <Button icon={<PlusOutlined />} onClick={() => setDeriveOpen((v) => !v)}>
-          {deriveOpen ? '收起物料列表' : '从物料编码清单添加'}
-        </Button>
-        <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>
-          保存清单
-        </Button>
+        {canEdit && (
+          <>
+            <Button icon={<PlusOutlined />} onClick={() => setDeriveOpen((v) => !v)}>
+              {deriveOpen ? '收起物料列表' : '从物料编码清单添加'}
+            </Button>
+            <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={handleSave}>
+              保存清单
+            </Button>
+          </>
+        )}
         <span style={{ color: 'var(--cms-muted)' }}>
           合计（暂定含税）：<b style={{ color: 'var(--cms-error)' }}>¥{formatAmount(totalAmount)}</b>
         </span>
@@ -176,7 +192,7 @@ export function ContractItemTab({
               >
                 全选
               </Button>
-              <Button size="small" type="primary" onClick={handleDerive}>
+              <Button size="small" type="primary" loading={deriving} onClick={handleDerive}>
                 确认添加到合同清单
               </Button>
             </Space>
@@ -282,13 +298,14 @@ export function ContractItemTab({
             title: '操作',
             width: 80,
             fixed: 'right',
-            render: (_, row) => (
-              <Popconfirm title="确认删除该清单行？" onConfirm={() => handleRemove(row.id)}>
-                <Button type="link" size="small" danger icon={<DeleteOutlined />}>
-                  删除
-                </Button>
-              </Popconfirm>
-            ),
+            render: (_, row) =>
+              canEdit ? (
+                <Popconfirm title="确认删除该清单行？" onConfirm={() => handleRemove(row.id)}>
+                  <Button type="link" size="small" danger icon={<DeleteOutlined />}>
+                    删除
+                  </Button>
+                </Popconfirm>
+              ) : null,
           },
         ]}
       />

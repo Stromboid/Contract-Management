@@ -200,6 +200,7 @@ export function PriceCompare() {
     },
     {
       title: '成交价\n不含税单价',
+      dataIndex: 'dealPrice',
       width: 140,
       align: 'right',
       render: (v: number | null | undefined, r) =>
@@ -243,6 +244,7 @@ export function PriceCompare() {
     },
     {
       title: '备注',
+      dataIndex: 'remark',
       width: 180,
       render: (v: string | null | undefined, r) =>
         editable ? (
@@ -374,7 +376,7 @@ export function PriceCompare() {
                     placeholder="请选择计价方式"
                     value={form.pricingMethod || undefined}
                     options={PRICING_METHODS.map((m) => ({ value: m.value, label: m.label }))}
-                    onChange={(v) => setForm((f) => ({ ...f, pricingMethod: v }))}
+                    onChange={(v) => { setDirty(true); setForm((f) => ({ ...f, pricingMethod: v })); }}
                   />
                 ) : (
                   <div style={{ minHeight: 32, lineHeight: '32px' }}>
@@ -389,7 +391,7 @@ export function PriceCompare() {
           <Card size="small" title="二、采购效益分析说明">
             <RichTextEditor
               value={form.benefitAnalysis}
-              onChange={(html) => setForm((f) => ({ ...f, benefitAnalysis: html }))}
+              onChange={(html) => { setDirty(true); setForm((f) => ({ ...f, benefitAnalysis: html })); }}
               variableGroups={getProcurementVariableGroups(MODULE_TYPE)}
               variableScope="procurement"
               disabled={!editable}

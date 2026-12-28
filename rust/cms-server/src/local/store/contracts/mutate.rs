@@ -18,15 +18,29 @@ impl LocalStore {
         created_by: Option<&str>,
         strict_code: bool,
     ) -> DomainResult<Contract> {
-        let project_id = str_field(input, "projectId")
-            .or_else(|| {
-                header_project_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
+        let project_id = header_project_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| str_field(input, "projectId"))
             .ok_or_else(|| {
                 DomainError::ProjectRequired("缺少项目上下文（projectId / x-project-id）".into())
             })?;
+        let task_id = opt_str(input, "taskId");
+        if let Some(ref tid) = task_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM procurement_tasks WHERE id = ? AND project_id = ? AND deleted = 0",
+            )
+            .bind(tid)
+            .bind(&project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest(
+                    "关联采购任务不存在或不属于当前项目".into(),
+                ));
+            }
+        }
 
         let mut code = str_field(input, "code").or_else(|| str_field(input, "contractCode"));
         if strict_code && code.is_none() {
@@ -180,6 +194,7 @@ impl LocalStore {
         let sign_date = normalize_date_str(input.get("signDate"));
         let exec_status = opt_str(input, "execStatus");
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO contracts (id, project_id, code, contract_code, name, type_code, sub_type_code, supplier_id, sign_date, amount, contract_amount, tax_rate_pct, payment_method_code, is_framework, is_supplement, parent_contract_id, year_seq, code_abbr_used, supplement_seq, supplement_type_code, exec_status, status, template_id, form_data, material_description, technical_clause_id, quality_clause_id, payment_clause_id, acceptance_clause_id, remark, payment_mode, monthly_rate, grace_days, interest_cap_ratio, created_by, task_id, version, synced, deleted, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)",
@@ -219,10 +234,10 @@ impl LocalStore {
         .bind(json_i64(input.get("graceDays")))
         .bind(json_num(input.get("interestCapRatio")))
         .bind(created_by.map(|s| s.to_string()).or_else(|| opt_str(input, "createdBy")))
-        .bind(opt_str(input, "taskId"))
+        .bind(&task_id)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -232,11 +247,6 @@ impl LocalStore {
                 db_err(e)
             }
         })?;
-
-        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
-            self.save_contract_ext_internal(&id, ext_val, false).await?;
-        }
-        self.sync_pay_ratio(&id).await?;
 
         for (file_name, url, size) in attachments {
             let aid = Uuid::new_v4().simple().to_string();
@@ -249,10 +259,16 @@ impl LocalStore {
             .bind(url)
             .bind(size)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
+
+        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
+            self.save_contract_ext_internal(&id, ext_val, false).await?;
+        }
+        self.sync_pay_ratio(&id).await?;
 
         if let Some(mids) = input.get("materialIds").and_then(|v| v.as_array()) {
             let ids: Vec<String> = mids
@@ -500,8 +516,9 @@ impl LocalStore {
         };
 
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let res = sqlx::query(
-            "UPDATE contracts SET code = ?, contract_code = ?, name = ?, type_code = ?, sub_type_code = ?, supplier_id = ?, sign_date = ?, amount = ?, contract_amount = ?, tax_rate_pct = ?, payment_method_code = ?, is_framework = ?, is_supplement = ?, supplement_type_code = ?, status = ?, template_id = ?, form_data = ?, material_description = ?, technical_clause_id = ?, quality_clause_id = ?, payment_clause_id = ?, acceptance_clause_id = ?, remark = ?, payment_mode = ?, task_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ?",
+            "UPDATE contracts SET code = ?, contract_code = ?, name = ?, type_code = ?, sub_type_code = ?, supplier_id = ?, sign_date = ?, amount = ?, contract_amount = ?, tax_rate_pct = ?, payment_method_code = ?, is_framework = ?, is_supplement = ?, supplement_type_code = ?, status = ?, template_id = ?, form_data = ?, material_description = ?, technical_clause_id = ?, quality_clause_id = ?, payment_clause_id = ?, acceptance_clause_id = ?, remark = ?, payment_mode = ?, task_id = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(&new_code)
         .bind(&new_code)
@@ -531,7 +548,7 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(before.version)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
@@ -541,17 +558,10 @@ impl LocalStore {
             ));
         }
 
-        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
-            self.save_contract_ext_internal(id, ext_val, false).await?;
-        }
-        self.sync_pay_ratio(id).await?;
-        if input.get("taxRatePct").is_some() {
-            self.sync_draft_tax_from_contract(id).await?;
-        }
         if let Some(atts) = safe_atts {
             sqlx::query("DELETE FROM contract_attachments WHERE contract_id = ?")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             for (file_name, url, size) in atts {
@@ -565,10 +575,19 @@ impl LocalStore {
                 .bind(url)
                 .bind(size)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
+        }
+        tx.commit().await.map_err(db_err)?;
+
+        if let Some(ext_val) = input.get("ext").filter(|v| v.is_object()) {
+            self.save_contract_ext_internal(id, ext_val, false).await?;
+        }
+        self.sync_pay_ratio(id).await?;
+        if input.get("taxRatePct").is_some() {
+            self.sync_draft_tax_from_contract(id).await?;
         }
 
         // Record change logs
@@ -595,8 +614,8 @@ impl LocalStore {
             .ok_or_else(|| DomainError::Internal("更新合同后读取失败".into()))
     }
 
-    pub(super) async fn insert_contract_change_log(
-        &self,
+    pub(super) async fn insert_contract_change_log_conn(
+        conn: &mut sqlx::SqliteConnection,
         contract_id: &str,
         field: &str,
         label: &str,
@@ -618,10 +637,34 @@ impl LocalStore {
         .bind(op_id)
         .bind(op_name)
         .bind(now_ms())
-        .execute(&self.pool)
+        .execute(conn)
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    pub(super) async fn insert_contract_change_log(
+        &self,
+        contract_id: &str,
+        field: &str,
+        label: &str,
+        before_val: Option<&str>,
+        after_val: Option<&str>,
+        op_id: Option<&str>,
+        op_name: Option<&str>,
+    ) -> DomainResult<()> {
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        Self::insert_contract_change_log_conn(
+            &mut conn,
+            contract_id,
+            field,
+            label,
+            before_val,
+            after_val,
+            op_id,
+            op_name,
+        )
+        .await
     }
 
     pub async fn contract_changes(
@@ -692,15 +735,22 @@ impl LocalStore {
                 "把合同置为「已签章」请用「签章」功能：它会同时保存签章件、记录签订日期与供应商快照".into(),
             ));
         }
-        sqlx::query(
-            "UPDATE contracts SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(status)
         .bind(now_ms())
         .bind(id)
+        .bind(c.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("合同状态已被他人修改，请刷新后重试".into()));
+        }
+        if let Some(ref tid) = c.task_id {
+            let _ = self.sync_contract_status(tid).await;
+        }
         Ok(json!({ "status": status }))
     }
 
@@ -765,8 +815,8 @@ impl LocalStore {
         let now = now_ms();
         let signed_at_str = fmt_ms(now);
 
-        sqlx::query(
-            "UPDATE contracts SET supplier_snapshot = ?, signed_file_path = ?, signed_file_name = ?, sign_date = ?, signed_date = ?, signed_at = ?, signed_remark = ?, status = 'SIGNED', exec_status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET supplier_snapshot = ?, signed_file_path = ?, signed_file_name = ?, sign_date = ?, signed_date = ?, signed_at = ?, signed_remark = ?, status = 'SIGNED', exec_status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(&snapshot_json)
         .bind(&final_path)
@@ -778,9 +828,17 @@ impl LocalStore {
         .bind(&next_exec)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("合同状态已被他人修改，请刷新后重试".into()));
+        }
+
+        if let Some(ref tid) = existing.task_id {
+            let _ = self.sync_contract_status(tid).await;
+        }
 
         self.get_contract_detail(id, Some(project_id))
             .await?
@@ -799,21 +857,40 @@ impl LocalStore {
             return Err(DomainError::NotFound("合同不存在".into()));
         }
         self.assert_contract_writable(Some(id), "驳回合同").await?;
+        let settled: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM final_settlements WHERE contract_id = ? AND status_code = 'SETTLED' AND deleted = 0 LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if settled.is_some() {
+            return Err(DomainError::BadRequest(
+                "合同已完成总结算，不可驳回；如需调整请先作废总结算单".into(),
+            ));
+        }
         let st = c.status.as_deref().unwrap_or("");
         if st != "APPROVING" && st != "SIGNED" {
             return Err(DomainError::BadRequest(
                 "仅「待签章 / 已签章」的合同可驳回回合同起草".into(),
             ));
         }
-        sqlx::query(
-            "UPDATE contracts SET status = 'DRAFT', signed_file_path = NULL, exec_status = 'DRAFT', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET status = 'DRAFT', signed_file_path = NULL, exec_status = 'DRAFT', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(id)
+        .bind(c.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("合同状态已被他人修改，请刷新后重试".into()));
+        }
         self.sync_pay_ratio(id).await?;
+        if let Some(ref tid) = c.task_id {
+            let _ = self.sync_contract_status(tid).await;
+        }
         self.get_contract_detail(id, Some(project_id))
             .await?
             .ok_or_else(|| DomainError::Internal("驳回后读取合同失败".into()))
@@ -836,6 +913,13 @@ impl LocalStore {
         if c.created_by.as_deref() != Some(user_id) {
             return Err(DomainError::BadRequest("只能删除本人创建的草稿".into()));
         }
+        if let Some(st) = c.status.as_deref() {
+            if !st.is_empty() && st != "DRAFT" {
+                return Err(DomainError::BadRequest(
+                    "该合同已提交，不能作为草稿删除".into(),
+                ));
+            }
+        }
         if let Some(es) = c.exec_status.as_deref() {
             if !es.is_empty() && es != "DRAFT" {
                 return Err(DomainError::BadRequest(
@@ -843,14 +927,18 @@ impl LocalStore {
                 ));
             }
         }
-        sqlx::query(
-            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(id)
+        .bind(c.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("草稿状态已被他人修改，请刷新后重试".into()));
+        }
         Ok(true)
     }
 

@@ -8,8 +8,8 @@
  */
 
 const DIGIT = ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'];
-// [组单位(元/万/亿/兆), 组内单位(拾/佰/仟)]
-const UNIT: [string[], string[]] = [['', '万', '亿', '兆'], ['', '拾', '佰', '仟']];
+// [组单位(元/万/亿/兆/京/垓), 组内单位(拾/佰/仟)]
+const UNIT: [string[], string[]] = [['', '万', '亿', '兆', '京', '垓'], ['', '拾', '佰', '仟']];
 
 /** 单个 4 位组转中文（组内空位合并为一个「零」，不处理跨组补零） */
 function sectionToChinese(section: number): string {
@@ -51,7 +51,7 @@ function convertInteger(num: number): string {
       continue;
     }
     if (out && (needZero || section < 1000)) out += '零';
-    out += sectionToChinese(section) + UNIT[0][i];
+    out += sectionToChinese(section) + (UNIT[0][i] ?? '');
     needZero = false;
   }
   return out;
@@ -67,6 +67,9 @@ export function amountToChineseCapital(input: number | string | null | undefined
   n = Math.abs(n);
 
   const cents = Math.round(Number(String(n) + 'e2'));
+  if (!Number.isFinite(cents)) {
+    return (neg ? '负' : '') + '零元整';
+  }
   const jiao = Math.floor(cents / 10) % 10;
   const fen = cents % 10;
   const intPart = Math.floor(cents / 100);

@@ -1084,28 +1084,49 @@ async fn batch1_project_isolation_and_rbac_boundaries() {
             Some(json!({ "qty": 6, "version": 0 })),
         ),
         ("DELETE", format!("/api/contract-materials/{}", cm.id), None),
-        ("GET", "/api/subcontractors".to_string(), None),
-        ("GET", "/api/subcontractors/options".to_string(), None),
-        ("GET", "/api/subcontractors/export".to_string(), None),
-        (
-            "POST",
-            "/api/subcontractors".to_string(),
-            Some(json!({ "name": "无头分包商", "projectId": "local-default-project" })),
-        ),
-        ("GET", "/api/other-projects".to_string(), None),
-        ("GET", "/api/other-projects/options".to_string(), None),
-        ("GET", "/api/other-projects/export".to_string(), None),
-        (
-            "POST",
-            "/api/other-projects".to_string(),
-            Some(json!({ "name": "无头他项", "projectId": "local-default-project" })),
-        ),
     ];
     for (method, uri, body) in missing_pid_routes {
         let (st, res) = json_req(&app, method, &uri, &admin_token, None, body).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{} {} should be 400", method, uri);
         assert_eq!(res["code"], 1412, "{} {} should return code 1412", method, uri);
     }
+
+    // 1b. GLOBAL 模式下 subcontractors / other-projects 无需 x-project-id；PROJECT 模式下强校验 400
+    let (st_global_sub, _) = json_req(&app, "GET", "/api/subcontractors", &admin_token, None, None).await;
+    assert_eq!(st_global_sub, StatusCode::OK, "GLOBAL scope should allow GET /api/subcontractors without x-project-id");
+    let (st_set_proj, _) = json_req(
+        &app,
+        "PUT",
+        "/api/system/params",
+        &admin_token,
+        None,
+        Some(json!([{ "key": "supplier.share.scope", "value": "PROJECT" }])),
+    )
+    .await;
+    assert_eq!(st_set_proj, StatusCode::OK);
+    for (method, uri, body) in [
+        ("GET", "/api/subcontractors", None),
+        ("GET", "/api/subcontractors/options", None),
+        ("GET", "/api/subcontractors/export", None),
+        ("POST", "/api/subcontractors", Some(json!({ "name": "无头分包商", "projectId": "local-default-project" }))),
+        ("GET", "/api/other-projects", None),
+        ("GET", "/api/other-projects/options", None),
+        ("GET", "/api/other-projects/export", None),
+        ("POST", "/api/other-projects", Some(json!({ "name": "无头他项", "projectId": "local-default-project" }))),
+    ] {
+        let (st, res) = json_req(&app, method, uri, &admin_token, None, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "PROJECT scope {} {} should be 400", method, uri);
+        assert_eq!(res["code"], 1412, "PROJECT scope {} {} should return code 1412", method, uri);
+    }
+    let _ = json_req(
+        &app,
+        "PUT",
+        "/api/system/params",
+        &admin_token,
+        None,
+        Some(json!([{ "key": "supplier.share.scope", "value": "GLOBAL" }])),
+    )
+    .await;
 
     // 2. ?projectId= query fallback works for window.open GET downloads & lists
     let exp_res = app
@@ -1636,7 +1657,7 @@ async fn batch1_xlsx_deflate_shared_strings_and_roundtrips() {
         .unwrap();
     assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
 
-    // 3. MaterialBase export -> import roundtrip
+    // 3. MaterialBase export formula-injection sanitization & export -> import roundtrip
     let (st, _) = json_req(
         &app,
         "POST",
@@ -1645,6 +1666,22 @@ async fn batch1_xlsx_deflate_shared_strings_and_roundtrips() {
         None,
         Some(json!({
             "name": "=CMD|'/c calc'!A0",
+            "spec": "RT-FORMULA",
+            "unit": "吨(t)",
+            "isAsset": false,
+            "isSafetyMaterial": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/materials",
+        &token,
+        None,
+        Some(json!({
+            "name": "RT-Material",
             "spec": "RT-1",
             "unit": "吨(t)",
             "isAsset": false,
@@ -1666,6 +1703,12 @@ async fn batch1_xlsx_deflate_shared_strings_and_roundtrips() {
         .unwrap();
     assert_eq!(mb_exp.status(), StatusCode::OK);
     let mb_xlsx = body_bytes(mb_exp).await;
+    let parsed_rows = cms_server::local::ooxml::read_xlsx_or_csv(&mb_xlsx, "export.xlsx").unwrap();
+    assert!(
+        parsed_rows.iter().any(|r| r.iter().any(|c| c == "'=CMD|'/c calc'!A0")),
+        "expected formula cell to be sanitized in xlsx export: {:?}",
+        parsed_rows
+    );
     let mb_imp = app
         .clone()
         .oneshot(
@@ -1940,6 +1983,1022 @@ async fn bug_derive_contract_materials_deduplicates_material_ids() {
         res
     );
     assert_eq!(res["data"]["created"], 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit6_offline_create_child_entity_rejects_cross_project_parent() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Project", "code": "PRJ-OTHER" }))
+        .await
+        .unwrap();
+    let other_contract = store
+        .create_contract(&json!({ "name": "Other Contract" }), Some(&other_proj.id))
+        .await
+        .unwrap();
+    let mb = store
+        .create_material_base(&json!({ "name": "跨项目物资", "spec": "X1", "unit": "吨" }))
+        .await
+        .unwrap();
+
+    let res = store
+        .apply_offline_intents(
+            "local-default-project",
+            "local-admin",
+            None,
+            &[json!({
+                "id": "intent-idor-cm-1",
+                "deviceId": "dev-idor",
+                "idempotencyKey": "idem-idor-cm-1",
+                "entityType": "contractMaterial",
+                "entityId": "cm-idor-1",
+                "op": "CREATE",
+                "clientAt": 1_700_000_000_000i64,
+                "payload": {
+                    "contractId": other_contract.id,
+                    "materialBaseId": mb.id,
+                    "unit": "吨",
+                    "qty": 5
+                }
+            })],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["results"][0]["status"], "REJECTED");
+    assert_eq!(res["results"][0]["errorCode"], "APPLY_ERROR");
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contract_materials WHERE id = 'cm-idor-1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit6_resolve_conflict_take_mine_applies_latest_round() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+
+    let contract = store
+        .create_contract(&json!({ "name": "Initial Name" }), Some("local-default-project"))
+        .await
+        .unwrap();
+    // Server advances to version 1
+    store
+        .update_contract(&contract.id, &json!({ "name": "Server V1", "version": 0 }))
+        .await
+        .unwrap();
+
+    // Round 1 offline edit with stale baseVersion=0 -> CONFLICT
+    let r1 = store
+        .apply_offline_intents(
+            "local-default-project",
+            "local-admin",
+            None,
+            &[json!({
+                "id": "intent-round-1",
+                "deviceId": "dev-round-1",
+                "idempotencyKey": "idem-round-1",
+                "entityType": "Contract",
+                "entityId": contract.id,
+                "op": "UPDATE",
+                "baseVersion": 0,
+                "clientAt": 1_700_000_001_000i64,
+                "payload": { "name": "Round 1 Name" }
+            })],
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1["results"][0]["status"], "CONFLICT");
+    let conflict_id = r1["results"][0]["conflictId"].as_str().unwrap().to_string();
+
+    // Round 2 offline edit on the same entity -> appends round 2 to the open conflict chain
+    let r2 = store
+        .apply_offline_intents(
+            "local-default-project",
+            "local-admin",
+            None,
+            &[json!({
+                "id": "intent-round-2",
+                "deviceId": "dev-round-2",
+                "idempotencyKey": "idem-round-2",
+                "entityType": "Contract",
+                "entityId": contract.id,
+                "op": "UPDATE",
+                "baseVersion": 0,
+                "clientAt": 1_700_000_002_000i64,
+                "payload": { "name": "Round 2 Latest Name" }
+            })],
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2["results"][0]["status"], "CONFLICT");
+
+    let resolved = store
+        .resolve_conflict("local-default-project", &conflict_id, "local-admin", "TAKE_MINE")
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, "RESOLVED");
+
+    let updated = store
+        .get_contract(&contract.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.name, "Round 2 Latest Name");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit6_offline_create_all_child_entities_reject_cross_project_parent() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Proj 2", "code": "PRJ-O2" }))
+        .await
+        .unwrap();
+    let other_contract = store
+        .create_contract(&json!({ "name": "Other C2" }), Some(&other_proj.id))
+        .await
+        .unwrap();
+    let other_settlement = store
+        .create_settlement(&json!({ "contractId": other_contract.id, "settleDate": "2026-12-01" }), &other_proj.id)
+        .await
+        .unwrap();
+    let mb = store
+        .create_material_base(&json!({ "name": "跨项目物资2", "spec": "X2", "unit": "件" }))
+        .await
+        .unwrap();
+
+    let intents = vec![
+        json!({
+            "id": "i-si", "deviceId": "d1", "idempotencyKey": "k-si",
+            "entityType": "settlementItem", "entityId": "si-1", "op": "CREATE", "clientAt": 1_700_000_010_000i64,
+            "payload": { "settlementId": other_settlement.id, "materialBaseId": mb.id, "qty": 1 }
+        }),
+        json!({
+            "id": "i-fc", "deviceId": "d1", "idempotencyKey": "k-fc",
+            "entityType": "factoringCost", "entityId": "fc-1", "op": "CREATE", "clientAt": 1_700_000_010_001i64,
+            "payload": { "contractId": other_contract.id, "financingAmount": 100 }
+        }),
+        json!({
+            "id": "i-opay", "deviceId": "d1", "idempotencyKey": "k-opay",
+            "entityType": "overduePayable", "entityId": "opay-1", "op": "CREATE", "clientAt": 1_700_000_010_002i64,
+            "payload": { "contractId": other_contract.id, "settlementMonth": "2026-12" }
+        }),
+        json!({
+            "id": "i-opmt", "deviceId": "d1", "idempotencyKey": "k-opmt",
+            "entityType": "overduePayment", "entityId": "opmt-1", "op": "CREATE", "clientAt": 1_700_000_010_003i64,
+            "payload": { "contractId": other_contract.id, "amount": 50 }
+        }),
+        json!({
+            "id": "i-cf", "deviceId": "d1", "idempotencyKey": "k-cf",
+            "entityType": "contractFulfillment", "entityId": "cf-1", "op": "CREATE", "clientAt": 1_700_000_010_004i64,
+            "payload": { "contractId": other_contract.id, "title": "跨项目履约" }
+        }),
+    ];
+
+    let res = store
+        .apply_offline_intents("local-default-project", "local-admin", None, &intents)
+        .await
+        .unwrap();
+    let results = res["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    for r in results {
+        assert_eq!(r["status"], "REJECTED", "expected REJECTED for {:?}", r);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit6_archive_file_includes_csp_sandbox_header() {
+    let (app, store, dir, admin_token) = setup_app().await;
+    let contract = store
+        .create_contract(&json!({ "name": "归档测试合同", "contractCode": "HT-ARC-1" }), Some("local-default-project"))
+        .await
+        .unwrap();
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/files/upload")
+                .header("authorization", format!("Bearer {}", admin_token))
+                .header("x-project-id", "local-default-project")
+                .header("content-type", "multipart/form-data; boundary=b1arc")
+                .body(Body::from(multipart_file_body("b1arc", "test-arc.txt", b"Signed contract content")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_json = body_json(up_resp).await;
+    let rel_key = up_json["data"][0]["key"].as_str().unwrap().to_string();
+
+    sqlx::query("UPDATE contracts SET signed_file_path = ?, archived_at = 1700000000000, status = 'ACTIVE' WHERE id = ?")
+        .bind(&rel_key)
+        .bind(&contract.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    let (tst, tree) = json_req(&app, "GET", "/api/archive/entries", &admin_token, Some("local-default-project"), None).await;
+    assert_eq!(tst, StatusCode::OK);
+    let file_path = tree["data"]["groups"]
+        .as_array()
+        .and_then(|groups| {
+            groups.iter().find_map(|g| {
+                g["items"].as_array().and_then(|items| {
+                    items.iter().find_map(|it| {
+                        if it.get("fileName").and_then(|v| v.as_str()) == Some("test-arc.txt") {
+                            it.get("zipPath").and_then(|v| v.as_str()).map(|s| s.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            })
+        })
+        .unwrap_or_else(|| panic!("archive groups missing test-arc.txt: {:?}", tree));
+    let enc_path: String = file_path
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/archive/file?projectId=local-default-project&path={}", enc_path))
+                .header("authorization", format!("Bearer {}", admin_token))
+                .header("x-project-id", "local-default-project")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit7_offline_create_contract_template_rejects_cross_project() {
+    let (app, store, dir, admin_token) = setup_app().await;
+
+    sqlx::query(
+        r#"INSERT INTO projects (id, code, name, version, synced, deleted, created_at, updated_at)
+           VALUES ('proj-b', 'PRJ-B', 'Project B', 1, 0, 0, 1000, 1000)"#,
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+
+    let body = json!({
+        "entityType": "contractTemplate",
+        "entityId": "tpl-cross-1",
+        "op": "CREATE",
+        "idempotencyKey": "dev-1:contractTemplate:tpl-cross-1:1",
+        "clientAt": 1700000000000_i64,
+        "payload": {
+            "name": "Cross Template",
+            "projectId": "proj-b"
+        }
+    });
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/offline/intents?projectId=local-default-project",
+        &admin_token,
+        Some("local-default-project"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let results = resp["data"]["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "REJECTED");
+    assert_eq!(results[0]["errorCode"], "APPLY_ERROR");
+
+    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contract_templates WHERE id = 'tpl-cross-1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit7_resolve_conflict_concurrent_only_one_succeeds() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+    let contract = store
+        .create_contract(
+            &json!({ "name": "Conc C1", "contractCode": "HT-CONC-1" }),
+            Some("local-default-project"),
+        )
+        .await
+        .unwrap();
+    store
+        .update_contract(
+            &contract.id,
+            &json!({ "name": "Conc C2", "version": contract.version }),
+        )
+        .await
+        .unwrap();
+
+    let conflict_intent = json!({
+        "id": "intent-conc-1",
+        "deviceId": "dev-1",
+        "entityType": "Contract",
+        "entityId": contract.id,
+        "op": "UPDATE",
+        "baseVersion": 0,
+        "idempotencyKey": "dev-1:Contract:conc:1",
+        "clientAt": 1700000001000_i64,
+        "payload": { "name": "Contract Mine" }
+    });
+    let apply_res = store
+        .apply_offline_intents("local-default-project", "local-admin", Some("dev-1"), &[conflict_intent])
+        .await
+        .unwrap();
+    assert_eq!(apply_res["results"][0]["status"], "CONFLICT");
+    let chain_id = apply_res["results"][0]["conflictId"].as_str().unwrap().to_string();
+
+    let (r1, r2) = tokio::join!(
+        store.resolve_conflict("local-default-project", &chain_id, "local-admin", "TAKE_MINE"),
+        store.resolve_conflict("local-default-project", &chain_id, "local-admin", "TAKE_MINE"),
+    );
+    let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
+    assert_eq!(ok_count, 1, "exactly one concurrent resolve_conflict must succeed");
+
+    let updated = store.get_contract(&contract.id).await.unwrap().unwrap();
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.name, "Contract Mine");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit8_ooxml_large_merge_cell_does_not_oom() {
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Master</t></is></c><c r="B1" t="inlineStr"><is><t>Slave</t></is></c></row>
+  </sheetData>
+</worksheet>"#;
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let zip = cms_server::local::ooxml::write_zip_bytes(&[
+        cms_server::local::ooxml::ZipEntryInput {
+            path: "xl/workbook.xml".into(),
+            data: wb_xml.as_bytes().to_vec(),
+        },
+        cms_server::local::ooxml::ZipEntryInput {
+            path: "xl/_rels/workbook.xml.rels".into(),
+            data: rels_xml.as_bytes().to_vec(),
+        },
+        cms_server::local::ooxml::ZipEntryInput {
+            path: "xl/worksheets/sheet1.xml".into(),
+            data: sheet_xml.as_bytes().to_vec(),
+        },
+    ])
+    .unwrap();
+    let rows = cms_server::local::ooxml::read_xlsx_or_csv(&zip, "merge.xlsx").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "Master");
+}
+
+#[tokio::test]
+async fn audit8_offline_cross_project_procurement_and_global_template_rejected() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Proj 8", "code": "PRJ-O8" }))
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO procurement_tasks (id, project_id, task_no, type, stage, status, version, synced, deleted, created_at, updated_at)
+           VALUES ('pt-other-1', ?, 'PT-1', 'SINGLE', 1, 'NOT_STARTED', 0, 0, 0, 1000, 1000)"#,
+    )
+    .bind(&other_proj.id)
+    .execute(&store.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO contract_templates (id, name, status, version, project_id, synced, deleted, created_at, updated_at)
+           VALUES ('tpl-global-1', 'Global Tpl', 1, 1, NULL, 0, 0, 1000, 1000)"#,
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+
+    let intents = vec![
+        json!({
+            "id": "i-pt-item", "deviceId": "d1", "idempotencyKey": "k-pt-item-8",
+            "entityType": "procurementTotalItem", "entityId": "pti-8", "op": "CREATE", "clientAt": 1700000020000_i64,
+            "payload": { "taskId": "pt-other-1", "materialName": "Cross Item" }
+        }),
+        json!({
+            "id": "i-tpl-global", "deviceId": "d1", "idempotencyKey": "k-tpl-glob-8",
+            "entityType": "contractTemplate", "entityId": "tpl-global-1", "op": "UPDATE", "baseVersion": 1, "clientAt": 1700000020001_i64,
+            "payload": { "name": "Hijacked Global" }
+        }),
+    ];
+    let res = store
+        .apply_offline_intents("local-default-project", "local-admin", None, &intents)
+        .await
+        .unwrap();
+    let results = res["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for r in results {
+        assert_eq!(r["status"], "REJECTED", "expected REJECTED for {:?}", r);
+    }
+
+    let tpl_name: String = sqlx::query_scalar("SELECT name FROM contract_templates WHERE id = 'tpl-global-1'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(tpl_name, "Global Tpl");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit9_local_archived_contract_blocks_settlement_ledger_reassign() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+    let contract_active = store
+        .create_contract(
+            &json!({ "name": "Active C", "contractCode": "HT-ACT-9" }),
+            Some("local-default-project"),
+        )
+        .await
+        .unwrap();
+    let contract_arch = store
+        .create_contract(
+            &json!({ "name": "Arch C", "contractCode": "HT-ARCH-9" }),
+            Some("local-default-project"),
+        )
+        .await
+        .unwrap();
+
+    let ledger = store
+        .create_settlement_ledger(
+            &json!({
+                "contractId": contract_active.id,
+                "settleMonth": "2026-12",
+                "yearSettleIncome": 100.0
+            }),
+            "local-default-project",
+            true,
+        )
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE contracts SET archived_at = 1000, status = 'ARCHIVED' WHERE id = ?")
+        .bind(&contract_arch.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    let err = store
+        .update_settlement_ledger(
+            &ledger.id,
+            &json!({
+                "contractId": contract_arch.id,
+                "version": ledger.version
+            }),
+            "local-default-project",
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("归档"),
+        "expected archive error for ledger reassign, got: {}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit10_create_doc_template_ignores_cross_project_body_project_id() {
+    let (app, store, dir, admin_token) = setup_app().await;
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Proj 10", "code": "PRJ-O10" }))
+        .await
+        .unwrap();
+
+    let cat_code: String = sqlx::query_scalar(
+        "SELECT item_code FROM dict_items WHERE type_code = 'doc_template_category' AND deleted = 0 LIMIT 1",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .unwrap();
+
+    let xlsx_bytes = cms_server::local::ooxml::write_xlsx("Sheet1", &["A"], &[vec!["1".into()]]).unwrap();
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/files/upload")
+                .header("authorization", format!("Bearer {}", admin_token))
+                .header("x-project-id", "local-default-project")
+                .header("content-type", "multipart/form-data; boundary=b1doctpl")
+                .body(Body::from(multipart_file_body("b1doctpl", "tpl.xlsx", &xlsx_bytes)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_json = body_json(up_resp).await;
+    let file_url = up_json["data"][0]["key"]
+        .as_str()
+        .or_else(|| up_json["data"][0]["url"].as_str())
+        .unwrap()
+        .to_string();
+
+    let body = json!({
+        "name": "Scoped Doc Tpl",
+        "categoryCode": cat_code,
+        "fileUrl": file_url,
+        "fileName": "tpl.xlsx",
+        "projectId": other_proj.id
+    });
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/doc-templates",
+        &admin_token,
+        Some("local-default-project"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "doc-template create failed: {:?}", resp);
+    let created_id = resp["data"]["id"].as_str().unwrap().to_string();
+    let stored_pid: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM contract_templates WHERE id = ?")
+            .bind(&created_id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_ne!(stored_pid.as_deref(), Some(other_proj.id.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit11_optimistic_lock_and_deleted_guards() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+
+    // 1. delete_asset respects deleted = 0 / version
+    let created = store
+        .create_asset(
+            "local-default-project",
+            &json!({
+                "name": "Audit11 Asset",
+                "category": "EQUIPMENT",
+                "spec": "X1",
+                "unit": "台",
+                "qty": 1,
+                "unitPrice": 100.0
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .delete_asset("local-default-project", &created.id)
+        .await
+        .unwrap();
+    let second = store
+        .delete_asset("local-default-project", &created.id)
+        .await
+        .unwrap_err();
+    assert!(
+        second.to_string().contains("不存在"),
+        "second delete_asset should return NotFound, got: {}",
+        second
+    );
+
+    // 2. reject_settlement checks version & deleted = 0
+    let st_resp = store
+        .create_settlement(
+            &json!({
+                "code": "SET-AUDIT11-001",
+                "period": "2026-12",
+                "amount": 500.0
+            }),
+            "local-default-project",
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE settlements SET status_code = 'PENDING' WHERE id = ?")
+        .bind(&st_resp.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let stale_err = store
+        .reject_settlement(&st_resp.id, "local-default-project", Some(st_resp.version + 99))
+        .await
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("修改"),
+        "stale reject_settlement should Conflict, got: {}",
+        stale_err
+    );
+    let rejected = store
+        .reject_settlement(&st_resp.id, "local-default-project", Some(st_resp.version))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status_code.as_deref(), Some("DRAFT"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit12_create_contract_cross_project_idor_and_fk_guards() {
+    let (app, store, dir, admin_token) = setup_app().await;
+    let other_proj = store
+        .create_project(&json!({ "name": "Other Proj 12", "code": "PRJ-O12" }))
+        .await
+        .unwrap();
+
+    // 1. P0: body.projectId must NOT override x-project-id on POST /api/contracts
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/contracts",
+        &admin_token,
+        Some("local-default-project"),
+        Some(json!({
+            "code": "CON-AUDIT12-001",
+            "name": "Scoped Contract 12",
+            "projectId": other_proj.id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create contract failed: {:?}", resp);
+    let cid = resp["data"]["id"].as_str().unwrap();
+    let stored_pid: String = sqlx::query_scalar("SELECT project_id FROM contracts WHERE id = ?")
+        .bind(cid)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_pid, "local-default-project");
+
+    // 2. P2: create_asset rejects non-existent / cross-project supplierId
+    let bad_asset = store
+        .create_asset(
+            "local-default-project",
+            &json!({
+                "name": "Bad FK Asset",
+                "supplierId": "non-existent-supplier"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_asset.to_string().contains("供应商"),
+        "expected supplier FK error, got: {}",
+        bad_asset
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit13_repayment_fk_and_deleted_guards() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+
+    // 1. P1: create_repayment rejects non-existent / cross-project supplierId
+    let bad_rep = store
+        .create_repayment(
+            "local-default-project",
+            &json!({
+                "code": "REP-AUDIT13-001",
+                "supplierId": "non-existent-supplier",
+                "details": [{ "period": "2026-12", "amount": 100.0 }]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        bad_rep.to_string().contains("供应商"),
+        "expected supplier FK error in repayment, got: {}",
+        bad_rep
+    );
+
+    // 2. P2: remove_material_base & remove_dict_item reject second delete
+    let mb = store
+        .create_material_base(&json!({
+            "name": "Audit13 Mat",
+            "spec": "S1",
+            "unit": "吨"
+        }))
+        .await
+        .unwrap();
+    store.remove_material_base(&mb.id).await.unwrap();
+    let second_mb = store.remove_material_base(&mb.id).await.unwrap_err();
+    assert!(
+        second_mb.to_string().contains("不存在"),
+        "second remove_material_base should NotFound, got: {}",
+        second_mb
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit14_offline_rbac_and_supplier_guards() {
+    let (app, store, dir, _admin_token) = setup_app().await;
+
+    // Create a read-only user who only has offline:view (no contract:edit)
+    let ro_role = store
+        .create_role(&json!({
+            "name": "OfflineViewer",
+            "code": "offline_viewer_14",
+            "permissionIds": ["perm-offline-view"]
+        }))
+        .await;
+    let role_id = if let Ok(r) = ro_role {
+        r.id
+    } else {
+        // Fallback: query permission id for offline:view
+        let pid: String = sqlx::query_scalar("SELECT id FROM permissions WHERE code = 'offline:view'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        store
+            .create_role(&json!({
+                "name": "OfflineViewer14",
+                "code": "offline_viewer_14b",
+                "permissionIds": [pid]
+            }))
+            .await
+            .unwrap()
+            .id
+    };
+    let u = store
+        .create_user(
+            &json!({
+                "username": "ro_offline_14",
+                "realName": "RO Offline 14",
+                "password": "Password123!",
+                "roleIds": [role_id]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .add_project_member("local-default-project", &u.id, "READONLY")
+        .await
+        .unwrap();
+    let ro_token = login_as(&app, "ro_offline_14", "Password123!").await;
+
+    // P1: offline:view user must NOT be able to mutate contracts via /api/offline/intents
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/offline/intents",
+        &ro_token,
+        Some("local-default-project"),
+        Some(json!([{
+            "entityType": "contracts",
+            "entityId": "c-any",
+            "op": "CREATE",
+            "payload": { "code": "CON-OFF-14", "name": "Bypass" }
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for offline RBAC bypass, got: {:?}", resp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit15_offline_supplier_create_no_deadlock() {
+    let (app, _store, dir, admin_token) = setup_app().await;
+
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/offline/intents",
+        &admin_token,
+        Some("local-default-project"),
+        Some(json!([{
+            "idempotencyKey": "k-audit15-sup",
+            "entityType": "suppliers",
+            "entityId": "sup-offline-15",
+            "op": "CREATE",
+            "payload": { "name": "Offline Supplier 15" }
+        }])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "offline supplier CREATE should not deadlock: {:?}", resp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit16_acquire_claim_requires_entity_write_permission() {
+    let (app, store, dir, _admin_token) = setup_app().await;
+    let pid: String = sqlx::query_scalar("SELECT id FROM permissions WHERE code = 'offline:view'")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    let role = store
+        .create_role(&json!({
+            "name": "OfflineViewer16",
+            "code": "offline_viewer_16",
+            "permissionIds": [pid]
+        }))
+        .await
+        .unwrap();
+    let u = store
+        .create_user(
+            &json!({
+                "username": "ro_claim_16",
+                "realName": "RO Claim 16",
+                "password": "Password123!",
+                "roleIds": [role.id]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .add_project_member("local-default-project", &u.id, "READONLY")
+        .await
+        .unwrap();
+    let ro_token = login_as(&app, "ro_claim_16", "Password123!").await;
+
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/claims",
+        &ro_token,
+        Some("local-default-project"),
+        Some(json!({
+            "entityType": "contracts",
+            "entityId": "c-claim-16"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for read-only claim acquire: {:?}", resp);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit22_state_machine_and_amount_guards() {
+    let (_app, store, dir, _admin_token) = setup_app().await;
+    let pid = "local-default-project";
+    let sup = store
+        .create_supplier(&json!({ "name": "Audit22 Supplier", "category": "SUPPLIER", "projectId": pid }))
+        .await
+        .unwrap();
+    let c = store
+        .create_contract_full(
+            &json!({
+                "code": "HT-AUDIT22-01",
+                "name": "Audit22 Contract",
+                "typeCode": "MATERIAL",
+                "supplierId": sup.id,
+                "amount": 10000
+            }),
+            Some(pid),
+            Some("admin"),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // 1. APPROVING contract (exec_status still DRAFT) cannot be removed as draft
+    store
+        .set_contract_status(&c.id, "APPROVING", pid)
+        .await
+        .unwrap();
+    let err_rm = store
+        .remove_draft_contract(&c.id, "admin", Some(pid))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_rm, cms_domain::DomainError::BadRequest(_)),
+        "expected BadRequest deleting APPROVING contract: {:?}",
+        err_rm
+    );
+
+    // 2. create_settlement rejects invalid statusCode
+    let err_st = store
+        .create_settlement(
+            &json!({
+                "contractId": c.id,
+                "statusCode": "BOGUS_STATUS",
+                "settleDate": "2026-10-01"
+            }),
+            pid,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_st, cms_domain::DomainError::BadRequest(_)));
+
+    // 3. Create a CONFIRMED monthly settlement, generate final settlement, and reject negative reduceAmount
+    store
+        .create_settlement(
+            &json!({
+                "contractId": c.id,
+                "statusCode": "CONFIRMED",
+                "amount": 5000,
+                "settleDate": "2026-09-01"
+            }),
+            pid,
+        )
+        .await
+        .unwrap();
+    let fs_draft = store
+        .generate_final_settlement(&c.id, pid, None)
+        .await
+        .unwrap();
+    let err_neg = store
+        .update_final_settlement_items(
+            &fs_draft.id,
+            &json!({
+                "items": [{ "month": "2026-10", "amount": 5000 }],
+                "reduceAmount": -100,
+                "version": fs_draft.version
+            }),
+            pid,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_neg, cms_domain::DomainError::BadRequest(_)));
+
+    // 4. Mark contract SIGNED and final settlement SETTLED -> blocks non-DRAFT settlement & reject_contract_to_draft
+    sqlx::query("UPDATE contracts SET status = 'SIGNED' WHERE id = ?")
+        .bind(&c.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE final_settlements SET status_code = 'SETTLED' WHERE id = ?")
+        .bind(&fs_draft.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    let err_settle = store
+        .create_settlement(
+            &json!({
+                "contractId": c.id,
+                "statusCode": "CONFIRMED",
+                "settleDate": "2026-10-01"
+            }),
+            pid,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_settle, cms_domain::DomainError::BadRequest(_)));
+
+    let err_rej = store
+        .reject_contract_to_draft(&c.id, pid)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_rej, cms_domain::DomainError::BadRequest(_)));
+
+    // 5. create_profit_loss runs atomically in transaction
+    let pl = store
+        .create_profit_loss(pid, Some("admin"), &json!({ "period": "2026-10" }))
+        .await
+        .unwrap();
+    assert_eq!(pl["period"].as_str(), Some("2026-10"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

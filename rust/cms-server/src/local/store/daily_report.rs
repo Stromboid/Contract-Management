@@ -164,6 +164,84 @@ impl LocalStore {
         Ok(())
     }
 
+    async fn hydrate_daily_relations_batch(&self, list: &mut [DailyReport]) -> DomainResult<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        let mut cids: Vec<String> = Vec::new();
+        let mut sids: Vec<String> = Vec::new();
+        for d in list.iter() {
+            if let Some(cid) = &d.contract_id {
+                if !cids.contains(cid) {
+                    cids.push(cid.clone());
+                }
+            }
+            if let Some(sid) = &d.supplier_id {
+                if !sids.contains(sid) {
+                    sids.push(sid.clone());
+                }
+            }
+        }
+        let mut contracts: HashMap<String, Value> = HashMap::new();
+        for chunk in cids.chunks(500) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT id, COALESCE(code, contract_code) AS code, name FROM contracts WHERE deleted = 0 AND id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(db_err)?;
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                contracts.insert(
+                    id.clone(),
+                    json!({
+                        "id": id,
+                        "code": r.try_get::<Option<String>, _>("code").ok().flatten(),
+                        "name": r.try_get::<String, _>("name").unwrap_or_default(),
+                    }),
+                );
+            }
+        }
+        let mut suppliers: HashMap<String, Value> = HashMap::new();
+        for chunk in sids.chunks(500) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT id, name FROM suppliers WHERE deleted = 0 AND id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            let rows = qb.build().fetch_all(&self.pool).await.map_err(db_err)?;
+            for r in rows {
+                let id: String = r.try_get("id").unwrap_or_default();
+                suppliers.insert(
+                    id.clone(),
+                    json!({
+                        "id": id,
+                        "name": r.try_get::<String, _>("name").unwrap_or_default(),
+                    }),
+                );
+            }
+        }
+        for d in list.iter_mut() {
+            if let Some(cid) = &d.contract_id {
+                if let Some(c) = contracts.get(cid) {
+                    d.contract = Some(c.clone());
+                }
+            }
+            if let Some(sid) = &d.supplier_id {
+                if let Some(s) = suppliers.get(sid) {
+                    d.supplier = Some(s.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn list_daily_reports(
         &self,
         project_id: &str,
@@ -171,6 +249,8 @@ impl LocalStore {
         page: u32,
         page_size: u32,
     ) -> DomainResult<(Vec<DailyReport>, i64)> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 5000);
         let mut cq = QueryBuilder::<Sqlite>::new(
             "SELECT COUNT(*) FROM daily_reports WHERE deleted = 0 AND project_id = ",
         );
@@ -196,9 +276,7 @@ impl LocalStore {
             .iter()
             .map(row_to_daily_report)
             .collect::<DomainResult<Vec<_>>>()?;
-        for d in &mut list {
-            self.hydrate_daily_relations(d).await?;
-        }
+        self.hydrate_daily_relations_batch(&mut list).await?;
         Ok((list, total))
     }
 
@@ -408,6 +486,35 @@ impl LocalStore {
             }
         }
 
+        let supplier_id = opt_str(data, "supplierId");
+        if let Some(ref sid) = supplier_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+            )
+            .bind(sid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+            }
+        }
+        let receipt_order_id = opt_str(data, "receiptOrderId");
+        if let Some(ref roid) = receipt_order_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM receipt_orders WHERE id = ? AND project_id = ? AND deleted = 0",
+            )
+            .bind(roid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联收货单不存在或不属于当前项目".into()));
+            }
+        }
+
         let id = Uuid::new_v4().simple().to_string();
         let now = now_ms();
         sqlx::query(
@@ -521,6 +628,21 @@ impl LocalStore {
         } else {
             before.contract_id.clone()
         };
+        if data.get("supplierId").is_some() {
+            if let Some(ref sid) = opt_str(data, "supplierId").filter(|s| !s.is_empty()) {
+                let ok: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+                )
+                .bind(sid)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+                if ok.is_none() {
+                    return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+                }
+            }
+        }
 
         if let Some(v) = data.get("version") {
             let provided = v.as_i64().ok_or_else(|| {
@@ -694,8 +816,8 @@ impl LocalStore {
             let now = now_ms();
             let now_str = fmt_ms(now);
             let final_remark = remark.map(|s| s.to_string()).or(row.confirm_remark);
-            sqlx::query(
-                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            let res = sqlx::query(
+                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
             )
             .bind(target)
             .bind(operator_name)
@@ -703,9 +825,15 @@ impl LocalStore {
             .bind(&final_remark)
             .bind(now)
             .bind(id)
+            .bind(row.version)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "数据已被其他用户修改，请刷新后重试".into(),
+                ));
+            }
             let updated = self.get_daily_report(id, Some(project_id)).await?;
             return Ok(serde_json::to_value(updated).map_err(|e| DomainError::Internal(e.to_string()))?);
         }
@@ -746,8 +874,8 @@ impl LocalStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         for (r, target) in rows.iter().zip(targets.iter()) {
             let final_remark = remark.map(|s| s.to_string()).or_else(|| r.confirm_remark.clone());
-            sqlx::query(
-                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            let res = sqlx::query(
+                "UPDATE daily_reports SET confirm_status_code = ?, confirmed_by = ?, confirmed_at = ?, confirm_remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
             )
             .bind(*target)
             .bind(operator_name)
@@ -755,9 +883,15 @@ impl LocalStore {
             .bind(&final_remark)
             .bind(now)
             .bind(&r.id)
+            .bind(r.version)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "部分现场记录已被其他用户修改，请刷新后重试".into(),
+                ));
+            }
         }
         tx.commit().await.map_err(db_err)?;
         Ok(json!({
@@ -937,8 +1071,9 @@ impl LocalStore {
             let sup_name = cell(idx_sup);
             let mut supplier_id: Option<String> = None;
             if !sup_name.is_empty() {
-                let sr = sqlx::query("SELECT id FROM suppliers WHERE name = ? AND deleted = 0 LIMIT 1")
+                let sr = sqlx::query("SELECT id FROM suppliers WHERE name = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0 LIMIT 1")
                     .bind(&sup_name)
+                    .bind(project_id)
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(db_err)?;

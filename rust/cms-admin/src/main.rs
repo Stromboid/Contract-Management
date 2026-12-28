@@ -136,7 +136,14 @@ async fn run() -> Result<bool, String> {
         }
         Commands::Check { kind } => match kind {
             CheckKind::TxBoundaries => {
-                let v = checks::check_tx_boundaries(std::path::Path::new("server/src"))?;
+                let root = if std::path::Path::new("server/src").exists() {
+                    std::path::Path::new("server/src")
+                } else if std::path::Path::new("reference/server/src").exists() {
+                    std::path::Path::new("reference/server/src")
+                } else {
+                    return Err("未找到 server/src 或 reference/server/src，请在仓库根目录执行".into());
+                };
+                let v = checks::check_tx_boundaries(root)?;
                 for line in &v { eprintln!("{}", line); }
                 println!("[check tx-boundaries] 违规数 {}", v.len());
                 Ok(v.is_empty())
@@ -217,10 +224,14 @@ async fn run() -> Result<bool, String> {
                         let pg_restore_bin = find_tool_in_path("pg_restore");
                         if custom_file.exists() && pg_restore_bin.is_some() {
                             // 使用 --single-transaction 保证原子恢复；任何非零退出码立即中止整个恢复并返回失败。
+                            let (safe_url, pg_pw) = cms_storage::backup::split_pg_url_password(&url);
                             let mut cmd = tokio::process::Command::new(pg_restore_bin.unwrap());
                             cmd.arg("--clean").arg("--if-exists").arg("--single-transaction")
                                 .arg("--no-owner").arg("--no-privileges")
-                                .arg("-d").arg(&url).arg(&custom_file);
+                                .arg("-d").arg(&safe_url).arg(&custom_file);
+                            if let Some(pw) = pg_pw {
+                                cmd.env("PGPASSWORD", pw);
+                            }
                             let out = cmd.output().await.map_err(|e| format!("调用 pg_restore 失败: {}", e))?;
                             if !out.status.success() {
                                 eprintln!("[restore] pg_restore stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -246,7 +257,17 @@ async fn run() -> Result<bool, String> {
                     let rep = meta.verify(storage.as_ref(), false).await?;
                     let mut imported = 0usize;
                     for k in rep.orphan_objects {
-                        if k.starts_with(".staging/") {
+                        if k.is_empty() || k.starts_with(".staging/") {
+                            continue;
+                        }
+                        let existing_status: Option<String> = sqlx::query_scalar(
+                            r#"SELECT status FROM cms_attachment_blobs WHERE storage_key=$1 LIMIT 1"#,
+                        )
+                        .bind(&k)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|e| format!("检查历史附件元数据失败 ({}): {}", k, e))?;
+                        if existing_status.is_some() {
                             continue;
                         }
                         let size = storage
@@ -296,8 +317,13 @@ fn find_tool_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn uuid_like_id() -> String {
-    let hex = format!("{:032x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-    hex
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{:024x}{:08x}", nanos, seq & 0xffff_ffff)
 }
 
 #[tokio::main]

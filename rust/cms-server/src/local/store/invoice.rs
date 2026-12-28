@@ -65,12 +65,12 @@ impl LocalStore {
         let self_ids: Vec<String> = list.iter().map(|i| i.id.clone()).collect();
 
         let mut contract_map: HashMap<String, Value> = HashMap::new();
-        if !contract_ids.is_empty() {
+        for chunk in contract_ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "SELECT c.id, COALESCE(c.code, c.contract_code) AS code, c.name, c.supplier_id, c.project_id, s.name AS supplier_name FROM contracts c LEFT JOIN suppliers s ON s.id = c.supplier_id WHERE c.id IN (",
             );
             let mut sep = q.separated(", ");
-            for id in &contract_ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
@@ -103,12 +103,12 @@ impl LocalStore {
         }
 
         let mut settle_map: HashMap<String, Value> = HashMap::new();
-        if !settlement_ids.is_empty() {
+        for chunk in settlement_ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "SELECT id, code, settle_date FROM settlements WHERE deleted = 0 AND id IN (",
             );
             let mut sep = q.separated(", ");
-            for id in &settlement_ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
@@ -127,12 +127,12 @@ impl LocalStore {
         }
 
         let mut red_of_map: HashMap<String, Value> = HashMap::new();
-        if !red_of_ids.is_empty() {
+        for chunk in red_of_ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "SELECT id, invoice_no, status_code FROM invoices WHERE deleted = 0 AND id IN (",
             );
             let mut sep = q.separated(", ");
-            for id in &red_of_ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
@@ -151,12 +151,12 @@ impl LocalStore {
         }
 
         let mut red_children_map: HashMap<String, Vec<Value>> = HashMap::new();
-        if !self_ids.is_empty() {
+        for chunk in self_ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "SELECT id, invoice_no, status_code, red_of_invoice_id FROM invoices WHERE deleted = 0 AND red_of_invoice_id IN (",
             );
             let mut sep = q.separated(", ");
-            for id in &self_ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
@@ -779,21 +779,32 @@ impl LocalStore {
             ));
         }
         let next_status = match inv.status_code.as_deref() {
-            None | Some("WAIT_VERIFY") => "VERIFIED",
+            Some("WAIT_VERIFY") => "VERIFIED",
             Some(other) => other,
+            None => {
+                return Err(DomainError::BadRequest(
+                    "当前发票缺少状态，无法执行查验".into(),
+                ));
+            }
         };
         if inv.status_code.as_deref() != Some(next_status) {
             let now = now_ms();
-            sqlx::query(
-                "UPDATE invoices SET status_code = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
+            let res = sqlx::query(
+                "UPDATE invoices SET status_code = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND status_code = 'WAIT_VERIFY' AND deleted = 0",
             )
             .bind(next_status)
             .bind(now)
             .bind(id)
             .bind(project_id)
+            .bind(inv.version)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+            if res.rows_affected() == 0 {
+                return Err(DomainError::Conflict(
+                    "发票状态已被其他用户修改，请刷新后重试".into(),
+                ));
+            }
         }
         self.get_invoice_detail(project_id, id)
             .await?
@@ -1306,11 +1317,7 @@ impl LocalStore {
     }
 }
 
-pub fn recognize_invoice_bytes(file_name: &str, bytes: &[u8]) -> Value {
-    // 1. 搜索增值税二维码 payload: 01,10,<code?>,<no>,<amount>,<YYYYMMDD>
-    let text = String::from_utf8_lossy(bytes);
-    let mut parsed: Option<(Option<String>, String, Option<f64>, Option<String>)> = None;
-
+fn parse_vat_qr_payload(text: &str) -> Option<(Option<String>, String, Option<f64>, Option<String>)> {
     for candidate in text.split(|c: char| c == '\n' || c == '\r' || c == '\0') {
         if let Some(pos) = candidate.find("01,10,") {
             let sub = &candidate[pos..];
@@ -1333,11 +1340,52 @@ pub fn recognize_invoice_bytes(file_name: &str, bytes: &[u8]) -> Value {
                     } else {
                         None
                     };
-                    parsed = Some((code, no_raw.to_string(), amt, date));
-                    break;
+                    return Some((code, no_raw.to_string(), amt, date));
                 }
             }
         }
+    }
+    None
+}
+
+fn scan_qr_from_image_bytes(bytes: &[u8]) -> Option<String> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let luma = img.to_luma8();
+    let try_decode = |gray: &image::GrayImage| -> Option<String> {
+        let mut prepared = rqrr::PreparedImage::prepare(gray.clone());
+        let grids = prepared.detect_grids();
+        for grid in grids {
+            if let Ok((_meta, content)) = grid.decode() {
+                if !content.trim().is_empty() {
+                    return Some(content);
+                }
+            }
+        }
+        None
+    };
+    if let Some(c) = try_decode(&luma) {
+        return Some(c);
+    }
+    // 小图/模糊图尝试 2 倍放大后二次识别（对齐 TS 1.5x/2x 重试）
+    let (w, h) = (luma.width(), luma.height());
+    if w > 0 && h > 0 && w <= 2000 && h <= 2000 {
+        let scaled = image::imageops::resize(&luma, w * 2, h * 2, image::imageops::FilterType::Triangle);
+        if let Some(c) = try_decode(&scaled) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn recognize_invoice_bytes(file_name: &str, bytes: &[u8]) -> Value {
+    // 1. 优先尝试图片（PNG/JPEG）像素解码 + 二维码识别；否则回退扫描原始文本字节中的 VAT 二维码载荷
+    let mut parsed: Option<(Option<String>, String, Option<f64>, Option<String>)> = None;
+    if let Some(qr_text) = scan_qr_from_image_bytes(bytes) {
+        parsed = parse_vat_qr_payload(&qr_text);
+    }
+    if parsed.is_none() {
+        let text = String::from_utf8_lossy(bytes);
+        parsed = parse_vat_qr_payload(&text);
     }
 
     // 2. 确定性文件名兜底解析：例如 "INV_26358871_1000.00.pdf" 或 "12345678.jpg"

@@ -42,6 +42,8 @@ export function OfflineOutbox() {
       setRows(list);
       setSummary(sum ?? null);
       notifyOutboxChanged();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '加载离线队列失败');
     } finally {
       setLoading(false);
     }
@@ -79,8 +81,12 @@ export function OfflineOutbox() {
 
   /** 重试：FAILED → PENDING（outbox_retry） */
   const onRetry = async (id: string) => {
-    await tauriInvoke('outbox_retry', { id });
-    await load();
+    try {
+      await tauriInvoke('outbox_retry', { id });
+      await load();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '重试失败');
+    }
   };
 
   const displayRows = useMemo(

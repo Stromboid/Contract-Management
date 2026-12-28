@@ -91,12 +91,29 @@ fn field_writable_by_client(model: &str, c: &ColumnMeta) -> bool {
     }
 }
 
+fn parse_datetime_value(s: &str) -> Option<NaiveDateTime> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|d| d.naive_utc())
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap()))
+        .ok()
+}
+
 fn bind_value<'q>(
     mut qb: sqlx::QueryBuilder<'q, Postgres>,
     c: &ColumnMeta,
     val: &Value,
-) -> sqlx::QueryBuilder<'q, Postgres> {
-    if val.is_null() {
+) -> Result<sqlx::QueryBuilder<'q, Postgres>, String> {
+    let empty_optional = c.optional
+        && c.ty != "String"
+        && c.ty != "Json"
+        && val.as_str().map(|s| s.trim().is_empty()).unwrap_or(false);
+    if val.is_null() || empty_optional {
         match c.ty.as_str() {
             "Int" => { qb.push_bind(None::<i32>); }
             "BigInt" => { qb.push_bind(None::<i64>); }
@@ -106,18 +123,47 @@ fn bind_value<'q>(
             "Json" => { qb.push_bind(None::<Value>); }
             _ => { qb.push_bind(None::<String>); }
         }
-        return qb;
+        return Ok(qb);
     }
     match c.ty.as_str() {
-        "Int" => { qb.push_bind(val.as_i64().map(|n| n as i32)); }
-        "BigInt" => { qb.push_bind(val.as_i64()); }
-        "Float" | "Decimal" => { qb.push_bind(val.as_f64().or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))); }
-        "Boolean" => { qb.push_bind(val.as_bool()); }
-        "DateTime" => { qb.push_bind(val.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.naive_utc())); }
+        "Int" => {
+            let n = val
+                .as_i64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .ok_or_else(|| format!("字段 {} 需为整数", c.field))?;
+            let i = i32::try_from(n).map_err(|_| format!("字段 {} 超出整数范围", c.field))?;
+            qb.push_bind(Some(i));
+        }
+        "BigInt" => {
+            let n = val
+                .as_i64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .ok_or_else(|| format!("字段 {} 需为整数", c.field))?;
+            qb.push_bind(Some(n));
+        }
+        "Float" | "Decimal" => {
+            let f = val
+                .as_f64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("字段 {} 需为有效数值", c.field))?;
+            qb.push_bind(Some(f));
+        }
+        "Boolean" => {
+            let b = val.as_bool().ok_or_else(|| format!("字段 {} 需为布尔值", c.field))?;
+            qb.push_bind(Some(b));
+        }
+        "DateTime" => {
+            let s = val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("字段 {} 需为有效日期时间", c.field))?;
+            let dt = parse_datetime_value(s)
+                .ok_or_else(|| format!("字段 {} 日期时间格式非法", c.field))?;
+            qb.push_bind(Some(dt));
+        }
         "Json" => { qb.push_bind(val.clone()); }
         _ => { qb.push_bind(val.as_str().map(str::to_owned).or_else(|| Some(val.to_string()))); }
     }
-    qb
+    Ok(qb)
 }
 
 fn sanitize_db_err(e: &sqlx::Error) -> String {
@@ -143,15 +189,49 @@ fn require_pool<'a>(state: &'a AppState, rid: Option<String>) -> Result<&'a PgPo
     guard_require_pool(state, rid).map_err(axum::response::IntoResponse::into_response)
 }
 
-fn find_model_safe(model_name: &str, rid: Option<String>) -> Result<ModelMeta, axum::response::Response> {
+fn find_model_safe(model_name: &str, rid: Option<String>) -> Result<&'static ModelMeta, axum::response::Response> {
     find_model(model_name).ok_or_else(|| {
         api_err(StatusCode::BAD_REQUEST, 1001, format!("不支持的数据模型：{}", model_name), rid).into_response()
     })
 }
 
-/// 校验模型上的关键外键（如 contractId）归属当前项目。
+fn allows_archived_contract_child(model_name: &str) -> bool {
+    matches!(
+        model_name,
+        "Invoice"
+            | "PaymentRecord"
+            | "PaymentProcedure"
+            | "RepaymentAgreement"
+            | "FactoringCost"
+            | "OverduePayable"
+            | "OverduePayment"
+    )
+}
+
+async fn assert_contract_not_archived(
+    pool: &PgPool,
+    contract_id: &str,
+    rid: Option<String>,
+) -> Result<(), axum::response::Response> {
+    let row: Option<(bool, String)> = sqlx::query_as(
+        r#"SELECT ("archivedAt" IS NOT NULL), COALESCE(status, '') FROM "Contract" WHERE id=$1"#,
+    )
+    .bind(contract_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("校验合同归档状态失败: {}", e), rid.clone()).into_response())?;
+    if let Some((has_archived_at, status)) = row {
+        if has_archived_at || status == "ARCHIVED" {
+            return Err(api_err(StatusCode::BAD_REQUEST, 1400, "关联合同已归档锁定，禁止写入", rid).into_response());
+        }
+    }
+    Ok(())
+}
+
+/// 校验模型上的关键外键（如 contractId）归属当前项目（无 projectId 列时也校验用户对合同所属项目的成员权限），并校验关联合同未归档。
 async fn check_model_fks(
     pool: &PgPool,
+    user: &crate::auth::AuthUser,
     m: &ModelMeta,
     body: &Map<String, Value>,
     project_id: Option<&str>,
@@ -162,32 +242,59 @@ async fn check_model_fks(
     }
     let cid_val = body.get("contractId");
     if let Some(pid) = project_id {
-        assert_fk_in_project(pool, "Contract", cid_val, pid, "关联合同", rid).await.map_err(IntoResponse::into_response)?;
+        assert_fk_in_project(pool, "Contract", cid_val, pid, "关联合同", rid.clone()).await.map_err(IntoResponse::into_response)?;
     } else if let Some(cid) = cid_val.and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        let exists: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "Contract" WHERE id=$1)"#)
-            .bind(cid).fetch_one(pool).await.unwrap_or(false);
-        if !exists {
+        let contract_pid: Option<String> = sqlx::query_scalar(r#"SELECT "projectId" FROM "Contract" WHERE id=$1"#)
+            .bind(cid)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("校验关联合同失败: {}", e), rid.clone()).into_response())?;
+        let Some(cpid) = contract_pid else {
             return Err(api_err(StatusCode::BAD_REQUEST, 1001, "关联合同不存在", rid).into_response());
+        };
+        if !user.is_super_admin {
+            assert_project_member(pool, user, &cpid, rid.clone()).await.map_err(IntoResponse::into_response)?;
+        }
+    }
+    if !allows_archived_contract_child(&m.name) {
+        if let Some(cid) = cid_val.and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            assert_contract_not_archived(pool, cid, rid).await?;
         }
     }
     Ok(())
 }
 
 async fn check_not_archived(pool: &PgPool, m: &ModelMeta, id: &str, rid: Option<String>) -> Result<(), axum::response::Response> {
-    if !has_column(m, "archivedAt") {
-        return Ok(());
+    if m.name == "Contract" {
+        return assert_contract_not_archived(pool, id, rid).await;
     }
-    let archived: Option<bool> = sqlx::query_scalar(&format!(
-        "SELECT (\"archivedAt\" IS NOT NULL) FROM \"{}\" WHERE id=$1",
-        m.name
-    ))
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-    if archived == Some(true) {
-        return Err(api_err(StatusCode::BAD_REQUEST, 1400, "记录已归档锁定，禁止修改或删除", rid).into_response());
+    if has_column(m, "archivedAt") {
+        let archived: Option<bool> = sqlx::query_scalar(&format!(
+            "SELECT (\"archivedAt\" IS NOT NULL) FROM \"{}\" WHERE id=$1",
+            m.name
+        ))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("校验归档状态失败: {}", e), rid.clone()).into_response())?;
+        if archived == Some(true) {
+            return Err(api_err(StatusCode::BAD_REQUEST, 1400, "记录已归档锁定，禁止修改或删除", rid).into_response());
+        }
+    }
+    if has_column(m, "contractId") && !allows_archived_contract_child(&m.name) {
+        let cid: Option<Option<String>> = sqlx::query_scalar(&format!(
+            "SELECT \"contractId\" FROM \"{}\" WHERE id=$1",
+            m.name
+        ))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询关联合同失败: {}", e), rid.clone()).into_response())?;
+        if let Some(Some(contract_id)) = cid {
+            if !contract_id.trim().is_empty() {
+                assert_contract_not_archived(pool, &contract_id, rid).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -235,7 +342,7 @@ async fn create_model_row(model_name: &str, edit_perm: &str, state: AppState, he
         None
     };
 
-    if let Err(r) = check_model_fks(pool, &m, obj, target_pid.as_deref(), rid.clone()).await {
+    if let Err(r) = check_model_fks(pool, &user, &m, obj, target_pid.as_deref(), rid.clone()).await {
         return r;
     }
 
@@ -299,7 +406,10 @@ async fn create_model_row(model_name: &str, edit_perm: &str, state: AppState, he
     ));
     for (idx, (c, v)) in cols.iter().zip(vals.iter()).enumerate() {
         if idx > 0 { qb.push(", "); }
-        qb = bind_value(qb, c, v);
+        qb = match bind_value(qb, c, v) {
+            Ok(q) => q,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, 1001, msg, rid).into_response(),
+        };
     }
     qb.push(")");
     if let Err(e) = qb.build().execute(pool).await {
@@ -376,12 +486,20 @@ async fn update_model_row(model_name: &str, edit_perm: &str, state: AppState, he
 
     // 4. 外键归属校验（若修改 contractId，需仍归属原 projectId）
     let target_pid: Option<String> = if has_column(&m, "projectId") {
-        sqlx::query_scalar(&format!("SELECT \"projectId\" FROM \"{}\" WHERE id=$1", m.name))
-            .bind(&id).fetch_optional(pool).await.ok().flatten().flatten()
+        match sqlx::query_scalar::<_, Option<String>>(&format!("SELECT \"projectId\" FROM \"{}\" WHERE id=$1", m.name))
+            .bind(&id)
+            .fetch_optional(pool)
+            .await
+        {
+            Ok(v) => v.flatten(),
+            Err(e) => {
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询记录所属项目失败: {}", e), rid).into_response();
+            }
+        }
     } else {
         None
     };
-    if let Err(r) = check_model_fks(pool, &m, obj, target_pid.as_deref(), rid.clone()).await {
+    if let Err(r) = check_model_fks(pool, &user, &m, obj, target_pid.as_deref(), rid.clone()).await {
         return r;
     }
 
@@ -392,10 +510,20 @@ async fn update_model_row(model_name: &str, edit_perm: &str, state: AppState, he
     let mut qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(format!("UPDATE \"{}\" SET ", m.name));
     let mut pushed = 0usize;
     for c in &updatable {
+        let val = obj.get(&c.field).cloned().unwrap_or(Value::Null);
+        if c.field == "name" {
+            if let Some(s) = val.as_str() {
+                if s.trim().is_empty() {
+                    return api_err(StatusCode::BAD_REQUEST, 1001, "名称不能为空", rid).into_response();
+                }
+            }
+        }
         if pushed > 0 { qb.push(", "); }
         qb.push(format!("\"{}\" = ", c.field));
-        let val = obj.get(&c.field).cloned().unwrap_or(Value::Null);
-        qb = bind_value(qb, c, &val);
+        qb = match bind_value(qb, c, &val) {
+            Ok(q) => q,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, 1001, msg, rid).into_response(),
+        };
         pushed += 1;
     }
     if has_column(&m, "version") {
@@ -406,6 +534,10 @@ async fn update_model_row(model_name: &str, edit_perm: &str, state: AppState, he
     if has_column(&m, "updatedAt") {
         if pushed > 0 { qb.push(", "); }
         qb.push(r#""updatedAt" = CURRENT_TIMESTAMP"#);
+        pushed += 1;
+    }
+    if pushed == 0 {
+        return api_err(StatusCode::BAD_REQUEST, 1001, "无可更新字段", rid).into_response();
     }
     qb.push(" WHERE id = ");
     qb.push_bind(id.clone());
@@ -481,8 +613,16 @@ async fn delete_project_safe(pool: &PgPool, user: &AuthUser, id: &str, rid: Opti
     if let Err(e) = assert_project_member(pool, user, id, rid.clone()).await {
         return e.into_response();
     }
-    let exists: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "Project" WHERE id=$1)"#)
-        .bind(id).fetch_one(pool).await.unwrap_or(false);
+    let exists: bool = match sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "Project" WHERE id=$1)"#)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询项目失败: {}", e), rid).into_response();
+        }
+    };
     if !exists {
         return api_err(StatusCode::NOT_FOUND, 1410, "项目不存在", rid).into_response();
     }
@@ -493,11 +633,16 @@ async fn delete_project_safe(pool: &PgPool, user: &AuthUser, id: &str, rid: Opti
         if find_model(table).is_none() {
             continue;
         }
-        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM \"{}\" WHERE \"projectId\"=$1", table))
+        let n: i64 = match sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM \"{}\" WHERE \"projectId\"=$1", table))
             .bind(id)
             .fetch_one(pool)
             .await
-            .unwrap_or(0);
+        {
+            Ok(cnt) => cnt,
+            Err(e) => {
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("检查项目关联数据({})失败: {}", label, e), rid).into_response();
+            }
+        };
         if n > 0 {
             details.push(format!("{} {} 条", label, n));
         }
@@ -582,12 +727,27 @@ async fn delete_model_row(model_name: &str, edit_perm: &str, state: AppState, he
     };
     let payload = row_json(&r, &m);
 
-    // 防止误删子数据导致外键级联污染：Contract 若有结算/发票关联则拦截（对齐 NestJS 合同删除守卫）
+    // 防止误删子数据导致外键级联污染：Contract 若有结算/发票/付款/总结算/合同物资关联则拦截
     if model_name == "Contract" {
-        let ref_cnt: i64 = sqlx::query_scalar(r#"SELECT (SELECT COUNT(*) FROM "Settlement" WHERE "contractId"=$1) + (SELECT COUNT(*) FROM "Invoice" WHERE "contractId"=$1)"#)
-            .bind(&id).fetch_one(pool).await.unwrap_or(0);
+        let ref_cnt: i64 = match sqlx::query_scalar(
+            r#"SELECT (SELECT COUNT(*) FROM "Settlement" WHERE "contractId"=$1)
+                    + (SELECT COUNT(*) FROM "Invoice" WHERE "contractId"=$1)
+                    + (SELECT COUNT(*) FROM "PaymentRecord" WHERE "contractId"=$1)
+                    + (SELECT COUNT(*) FROM "FinalSettlement" WHERE "contractId"=$1)
+                    + (SELECT COUNT(*) FROM "ContractMaterial" WHERE "contractId"=$1)"#,
+        )
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("check contract references failed for {}: {}", id, e);
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, "校验合同关联数据失败", rid).into_response();
+            }
+        };
         if ref_cnt > 0 {
-            return api_err(StatusCode::BAD_REQUEST, 1001, "合同已关联结算单或发票，不可直接删除，请归档或变更状态", rid).into_response();
+            return api_err(StatusCode::BAD_REQUEST, 1001, "合同已关联结算单、发票、付款记录或合同物资，不可直接删除，请归档或变更状态", rid).into_response();
         }
     }
 
@@ -599,6 +759,18 @@ async fn delete_model_row(model_name: &str, edit_perm: &str, state: AppState, he
 
     write_operation_log(pool, Some(&user), model_name, "删除", "DELETE", &format!("/api/{}/{}", model_name, id), Some(payload.clone()), row_pid.as_deref(), rid.clone(), true, None).await;
     ok_resp(StatusCode::OK, payload, rid)
+}
+
+fn parse_optional_f64(v: &Value) -> Result<Option<f64>, &'static str> {
+    if v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
+        return Ok(None);
+    }
+    let f = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|x| x.is_finite())
+        .ok_or("需为有效数值")?;
+    Ok(Some(f))
 }
 
 /// 项目更新（专用入口，先校验目标项目成员身份，禁止改 code 冲突和越权）。
@@ -623,25 +795,39 @@ pub async fn update_project_safe(
         Some(v) => v,
         None => return api_err(StatusCode::CONFLICT, 40900, "缺少或非法的 version 字段（乐观锁），请刷新后重试", rid).into_response(),
     };
-    let allowed = ["name", "nameAbbr", "codeAbbr", "branchCompany", "branchCompanyAbbr", "undertaker", "packageLeader", "projectManager", "industryType", "provinceCity", "siteLocation", "projectAddress", "materialOrigin", "status", "description", "managerId"];
+    let allowed = ["name", "nameAbbr", "codeAbbr", "branchCompany", "branchCompanyAbbr", "undertaker", "packageLeader", "projectManager", "industryType", "provinceCity", "siteLocation", "projectAddress", "materialOrigin", "status", "description", "managerId", "settlementStartDate", "startDate", "endDate"];
     let mut qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new("UPDATE \"Project\" SET ");
     let mut pushed = 0usize;
-    for (idx, field) in allowed.iter().enumerate() {
-        if let Some(v) = body.get(*field) {
+    for field in allowed {
+        if let Some(v) = body.get(field) {
             if pushed > 0 { qb.push(", "); }
             qb.push(format!("\"{}\" = ", field));
-            if idx == 2 || *field == "name" || *field == "code" {
-                qb.push_bind(v.as_str().map(str::to_owned));
+            if matches!(field, "settlementStartDate" | "startDate" | "endDate") {
+                if v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
+                    qb.push_bind(None::<NaiveDateTime>);
+                } else if let Some(dt) = v.as_str().and_then(parse_datetime_value) {
+                    qb.push_bind(Some(dt));
+                } else {
+                    return api_err(StatusCode::BAD_REQUEST, 1001, format!("字段 {} 日期时间格式非法", field), rid).into_response();
+                }
+            } else if v.is_null() {
+                qb.push_bind(None::<String>);
+            } else if let Some(s) = v.as_str() {
+                qb.push_bind(Some(s.to_owned()));
             } else {
-                qb.push_bind(v.as_str().map(str::to_owned));
+                return api_err(StatusCode::BAD_REQUEST, 1001, format!("字段 {} 必须为字符串", field), rid).into_response();
             }
             pushed += 1;
         }
     }
-    if let Some(v) = body.get("selfContractAmount").and_then(|v| v.as_f64()) {
+    if let Some(v) = body.get("selfContractAmount") {
+        let parsed = match parse_optional_f64(v) {
+            Ok(val) => val,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, 1001, format!("字段 selfContractAmount {}", msg), rid).into_response(),
+        };
         if pushed > 0 { qb.push(", "); }
         qb.push(r#""selfContractAmount" = "#);
-        qb.push_bind(v);
+        qb.push_bind(parsed);
         pushed += 1;
     }
     if pushed > 0 { qb.push(", "); }
@@ -658,6 +844,33 @@ pub async fn update_project_safe(
             }
             ok_resp(StatusCode::OK, json!({"id": id}), rid)
         }
-        _ => api_err(StatusCode::CONFLICT, 40900, "数据已被其他用户修改，请刷新后重试", rid).into_response(),
+        Ok(_) => api_err(StatusCode::CONFLICT, 40900, "数据已被其他用户修改，请刷新后重试", rid).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, 1001, sanitize_db_err(&e), rid).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_datetime_and_bind_value_handles_strings_and_empty_optional() {
+        assert!(parse_datetime_value("2026-12-26T10:00:00Z").is_some());
+        assert!(parse_datetime_value("2026-12-26 10:00:00").is_some());
+        assert!(parse_datetime_value("2026-12-26T10:00:00").is_some());
+        assert!(parse_datetime_value("2026-12-26").is_some());
+        assert!(parse_datetime_value("not-a-date").is_none());
+
+        let opt_int = ColumnMeta { field: "age".into(), ty: "Int".into(), optional: true, id: false, updated_at: false, has_default: false };
+        let req_int = ColumnMeta { field: "age".into(), ty: "Int".into(), optional: false, id: false, updated_at: false, has_default: false };
+        assert!(bind_value(sqlx::QueryBuilder::new("SELECT "), &opt_int, &json!("")).is_ok());
+        assert!(bind_value(sqlx::QueryBuilder::new("SELECT "), &opt_int, &json!("42")).is_ok());
+        assert!(bind_value(sqlx::QueryBuilder::new("SELECT "), &req_int, &json!("")).is_err());
+        assert!(bind_value(sqlx::QueryBuilder::new("SELECT "), &opt_int, &json!("abc")).is_err());
+
+        assert_eq!(parse_optional_f64(&json!(null)).unwrap(), None);
+        assert_eq!(parse_optional_f64(&json!("")).unwrap(), None);
+        assert_eq!(parse_optional_f64(&json!(" 123.45 ")).unwrap(), Some(123.45));
+        assert!(parse_optional_f64(&json!("NaN")).is_err());
     }
 }

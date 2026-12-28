@@ -124,7 +124,7 @@ function RepaymentList({ suppliers }: { suppliers: any[] }) {
             render: (_, row) =>
               canEdit ? (
                 <Space size={4}>
-                  <Button type="link" size="small" onClick={() => editorTab.openEdit(row.id)}>编辑</Button>
+                  <Button type="link" size="small" onClick={() => editorTab.openEdit(row.id, row)}>编辑</Button>
                   <Popconfirm
                     title="确认删除该协议？"
                     onConfirm={async () => {
@@ -157,21 +157,26 @@ function RepaymentEditor({
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [loadedVersion, setLoadedVersion] = useState<number | undefined>(undefined);
   const [codeStatus, setCodeStatus] = useState<'' | 'error' | 'success'>('');
   const [codeHelp, setCodeHelp] = useState<string>('');
   /** 列表页递过来的整行；有 id 时按 id 拉详情（编辑器标签与列表是两个独立实例，拿不到列表的 state） */
   const editingId = (seed as any)?.id as string | undefined;
 
   useEffect(() => {
+    let alive = true;
     const load = async () => {
       form.resetFields();
       if (!editingId) {
+        setLoadedVersion(undefined);
         form.setFieldsValue({ details: [{}] });
         return;
       }
       setLoading(true);
       try {
         const detail: any = await repaymentApi.detail(editingId);
+        if (!alive) return;
+        setLoadedVersion(detail?.version);
         // 注意：表单字段名必须与后端 RepaymentAgreement / RepaymentDetail 保持一致
         form.setFieldsValue({
           ...detail,
@@ -182,13 +187,16 @@ function RepaymentEditor({
           })),
         });
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     };
     load();
     setDirty(false);
     setCodeStatus('');
     setCodeHelp('');
+    return () => {
+      alive = false;
+    };
     // 仅在换记录时回填（form 实例稳定）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingId]);
@@ -214,6 +222,7 @@ function RepaymentEditor({
     const res: any = await repaymentApi.suggestCode();
     if (res?.code) {
       form.setFieldsValue({ code: res.code });
+      setDirty(true);
       setCodeStatus('success');
       setCodeHelp('');
     }
@@ -239,7 +248,7 @@ function RepaymentEditor({
         dueDate:formatDayOrNull(d.dueDate) ?? undefined,
       })),
       // 乐观锁：编辑态必须回传 version，否则后端 assertVersion 抛 409
-      version: (seed as any)?.version,
+      version: loadedVersion ?? (seed as any)?.version,
     };
     setSaving(true);
     try {

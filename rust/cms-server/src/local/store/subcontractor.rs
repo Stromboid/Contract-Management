@@ -131,29 +131,32 @@ impl LocalStore {
         .await
         .map_err(db_err)?;
         if has_ledger_tbl.is_some() && !list.is_empty() {
-            let mut lqb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-                "SELECT subcontractor_id, COUNT(*) as cnt FROM labor_auth_ledgers WHERE subcontractor_id IN (",
-            );
-            for (idx, s) in list.iter().enumerate() {
-                if idx > 0 {
-                    lqb.push(", ");
+            let mut map: HashMap<String, i64> = HashMap::new();
+            let sub_ids: Vec<String> = list.iter().map(|s| s.id.clone()).collect();
+            for chunk in sub_ids.chunks(500) {
+                let mut lqb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                    "SELECT subcontractor_id, COUNT(*) as cnt FROM labor_auth_ledgers WHERE subcontractor_id IN (",
+                );
+                for (idx, sid) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        lqb.push(", ");
+                    }
+                    lqb.push_bind(sid.clone());
                 }
-                lqb.push_bind(s.id.clone());
-            }
-            lqb.push(") GROUP BY subcontractor_id");
-            if let Ok(lrows) = lqb.build().fetch_all(&self.pool).await {
-                let mut map: HashMap<String, i64> = HashMap::new();
-                for lr in lrows {
-                    if let (Ok(sid), Ok(cnt)) = (
-                        lr.try_get::<String, _>("subcontractor_id"),
-                        lr.try_get::<i64, _>("cnt"),
-                    ) {
-                        map.insert(sid, cnt);
+                lqb.push(") GROUP BY subcontractor_id");
+                if let Ok(lrows) = lqb.build().fetch_all(&self.pool).await {
+                    for lr in lrows {
+                        if let (Ok(sid), Ok(cnt)) = (
+                            lr.try_get::<String, _>("subcontractor_id"),
+                            lr.try_get::<i64, _>("cnt"),
+                        ) {
+                            *map.entry(sid).or_insert(0) += cnt;
+                        }
                     }
                 }
-                for s in &mut list {
-                    s.ledger_count = Some(*map.get(&s.id).unwrap_or(&0));
-                }
+            }
+            for s in &mut list {
+                s.ledger_count = Some(*map.get(&s.id).unwrap_or(&0));
             }
         } else {
             for s in &mut list {
@@ -317,15 +320,19 @@ impl LocalStore {
             .ok_or_else(|| DomainError::NotFound("分包商不存在".into()))?;
         let next = if existing.status == 1 { 0 } else { 1 };
         let now = now_ms();
-        sqlx::query(
-            "UPDATE subcontractors SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE subcontractors SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("分包商已被他人修改，请刷新后重试".into()));
+        }
         self.get_subcontractor(id, project_id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换分包商状态后读取失败".into()))
@@ -375,14 +382,17 @@ impl LocalStore {
             )));
         }
         let now = now_ms();
-        sqlx::query(
-            "UPDATE subcontractors SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE subcontractors SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("分包商不存在".into()));
+        }
         Ok(true)
     }
 

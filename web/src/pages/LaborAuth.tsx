@@ -8,8 +8,10 @@ import dayjs from 'dayjs';
 import { withToken } from '../utils/download';
 import { laborApi } from '@/api/business';
 import { fileApi } from '@/api/auth';
+import { safeHref, sanitizePrintHtml } from '@/utils/sanitizeHtml';
 import { useTable } from '@/hooks/useTable';
 import { useEditorTab, useTabRefresh } from '@/hooks/useTabs';
+import { usePermission } from '@/hooks/usePermission';
 import { useContainerWidth } from '@/hooks/useContainerWidth';
 import { EditorTabPage } from '@/components/editor/EditorTabPage';
 import { Can } from '@/components/Can';
@@ -64,7 +66,7 @@ function LetterPreviewModal({
     >
       <iframe
         title="授权委托书预览"
-        srcDoc={html}
+        srcDoc={sanitizePrintHtml(html)}
         style={{ width: '100%', height: '68vh', border: 'none', background: 'var(--cms-paper)' }}
       />
     </Modal>
@@ -225,9 +227,16 @@ function LaborAuthList() {
 
   // 编辑视图挂载后再赋值（<Form> 连接后），避免赋值丢失
   useEffect(() => {
+    const s = seed as any;
+    setEditingId(s?.id ?? null);
+    setVersion(s?.version);
+    setIdCardFront(s?.idCardFront || null);
+    setIdCardBack(s?.idCardBack || null);
+    setSignedAuthFile(s?.signedAuthFile || null);
+    setSignatureScreenshot(s?.signatureScreenshot || null);
     form.resetFields();
-    if (seed) {
-      form.setFieldsValue({ ...(seed as any), subcontractId: (seed as any).subcontractId || undefined });
+    if (s) {
+      form.setFieldsValue({ ...s, subcontractId: s.subcontractId || undefined });
     }
     setDirty(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -241,6 +250,7 @@ function LaborAuthList() {
       const url = files?.[0]?.url;
       if (!url) throw new Error('上传失败');
       setter(url);
+      setDirty(true);
       message.success('上传成功');
     } catch {
       /* 错误已由拦截器提示 */
@@ -290,7 +300,8 @@ function LaborAuthList() {
     const html = savedId ? await laborApi.letterHtml(savedId) : preview.html;
     const w = window.open('', '_blank');
     if (!w) return message.warning('浏览器阻止了新窗口，请允许弹窗后重试');
-    w.document.write(html);
+    w.opener = null;
+    w.document.write(sanitizePrintHtml(html));
     w.document.close();
     w.focus();
     setTimeout(() => w.print(), 500);
@@ -301,13 +312,21 @@ function LaborAuthList() {
   };
 
   /** 上传签字盖章版 + 签字截图 → 已完成（关页签，列表经 useTabRefresh 自动刷新） */
+  const [completing, setCompleting] = useState(false);
+  const canEdit = usePermission('labor:edit');
   const completeFlow = async () => {
+    if (completing) return;
     if (!editingId) return message.warning('请先导出 PDF 并保存到分包授权台账');
     if (!signedAuthFile) return message.warning('请上传签字盖章版委托书');
     if (!signatureScreenshot) return message.warning('请上传委托书签字部分截图');
-    await laborApi.complete(editingId, { signedAuthFile, signatureScreenshot });
-    message.success('已完成，分包授权台账已更新');
-    editorTab.closeEditor();
+    setCompleting(true);
+    try {
+      await laborApi.complete(editingId, { signedAuthFile, signatureScreenshot });
+      message.success('已完成，分包授权台账已更新');
+      editorTab.closeEditor();
+    } finally {
+      setCompleting(false);
+    }
   };
 
   const saveOnly = async () => {
@@ -316,13 +335,22 @@ function LaborAuthList() {
     const payload = { ...values, idCardFront, idCardBack, signatureScreenshot, signedAuthFile, version };
     setSaving(true);
     try {
-      if (editingId) await laborApi.update(editingId, payload);
-      else {
+      let savedId = editingId;
+      if (editingId) {
+        const updated: any = await laborApi.update(editingId, payload);
+        if (updated?.version !== undefined) setVersion(updated.version);
+      } else {
         const saved: any = await laborApi.create(payload);
-        setEditingId(saved?.id || null);
+        savedId = saved?.id || null;
+        setEditingId(savedId);
+        if (saved?.version !== undefined) setVersion(saved.version);
       }
+      if (savedId) {
+        const full: any = await laborApi.detail(savedId).catch(() => undefined);
+        if (full?.version !== undefined) setVersion(full.version);
+      }
+      setDirty(false);
       message.success('保存成功');
-      editorTab.closeEditor();
     } finally {
       setSaving(false);
     }
@@ -334,7 +362,7 @@ function LaborAuthList() {
       title={editingId ? '编辑授权委托书' : '新增分包材料员授权委托书'}
       saving={saving}
       dirty={dirty}
-      onSave={saveOnly}
+      onSave={canEdit ? saveOnly : undefined}
       saveText="保存"
     >
       <Alert
@@ -390,7 +418,7 @@ function LaborAuthList() {
               maxCount={1}
               fileList={toUploadList(idCardFront, '身份证正面')}
               beforeUpload={(file) => { upload(file as unknown as File, setIdCardFront, 'idCardFront'); return false; }}
-              onRemove={() => { setIdCardFront(null); return true; }}
+              onRemove={() => { setIdCardFront(null); setDirty(true); return true; }}
               showUploadList={{ showPreviewIcon: true, showRemoveIcon: true }}
             >
               {!idCardFront && (
@@ -405,7 +433,7 @@ function LaborAuthList() {
               maxCount={1}
               fileList={toUploadList(idCardBack, '身份证反面')}
               beforeUpload={(file) => { upload(file as unknown as File, setIdCardBack, 'idCardBack'); return false; }}
-              onRemove={() => { setIdCardBack(null); return true; }}
+              onRemove={() => { setIdCardBack(null); setDirty(true); return true; }}
             >
               {!idCardBack && (
                 <div><UploadOutlined /><div style={{ marginTop: 4 }}>{uploading === 'idCardBack' ? '上传中…' : '上传'}</div></div>
@@ -418,7 +446,7 @@ function LaborAuthList() {
               maxCount={1}
               fileList={toUploadList(signedAuthFile, '签字盖章版委托书')}
               beforeUpload={(file) => { upload(file as unknown as File, setSignedAuthFile, 'signedAuthFile'); return false; }}
-              onRemove={() => { setSignedAuthFile(null); return true; }}
+              onRemove={() => { setSignedAuthFile(null); setDirty(true); return true; }}
             >
               <Button icon={<UploadOutlined />} loading={uploading === 'signedAuthFile'}>上传文件</Button>
             </Upload>
@@ -430,7 +458,7 @@ function LaborAuthList() {
               maxCount={1}
               fileList={toUploadList(signatureScreenshot, '签字部分截图')}
               beforeUpload={(file) => { upload(file as unknown as File, setSignatureScreenshot, 'signatureScreenshot'); return false; }}
-              onRemove={() => { setSignatureScreenshot(null); return true; }}
+              onRemove={() => { setSignatureScreenshot(null); setDirty(true); return true; }}
             >
               {!signatureScreenshot && (
                 <div><UploadOutlined /><div style={{ marginTop: 4 }}>{uploading === 'signatureScreenshot' ? '上传中…' : '上传'}</div></div>
@@ -448,11 +476,11 @@ function LaborAuthList() {
 
       {/* 操作区：保存 / 预览并导出 PDF / 上传盖章件并完成 */}
       <Space wrap style={{ marginTop: 12 }}>
-        <Button icon={<SaveOutlined />} loading={saving} onClick={saveOnly}>保存</Button>
+        {canEdit && <Button icon={<SaveOutlined />} loading={saving} onClick={saveOnly}>保存</Button>}
         <Button type="primary" icon={<FilePdfOutlined />} onClick={() => openPreview(editingId)}>
           预览并导出 PDF
         </Button>
-        <Button onClick={completeFlow}>上传盖章件并完成</Button>
+        {canEdit && <Button loading={completing} onClick={completeFlow}>上传盖章件并完成</Button>}
       </Space>
 
       <LetterPreviewModal
@@ -489,7 +517,9 @@ function LaborAuthDetailBody({ detail }: { detail: any }) {
           {detail?.idCardBack ? <Image src={detail.idCardBack} width={140} /> : '-'}
         </Descriptions.Item>
         <Descriptions.Item label="签字盖章版委托书">
-          {detail?.signedAuthFile ? <a href={detail.signedAuthFile} target="_blank" rel="noreferrer">查看文件</a> : '-'}
+          {safeHref(detail?.signedAuthFile) ? (
+            <a href={safeHref(detail?.signedAuthFile)} target="_blank" rel="noreferrer">查看文件</a>
+          ) : '-'}
         </Descriptions.Item>
         <Descriptions.Item label="签字部分截图">
           {detail?.signatureScreenshot ? <Image src={detail.signatureScreenshot} width={160} /> : '-'}

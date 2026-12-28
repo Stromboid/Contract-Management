@@ -55,11 +55,19 @@ export function Templates() {
 
   useEffect(() => {
     if (!versionOpen || !versionRow) return;
+    let alive = true;
     setVersionLoading(true);
     templateApi
       .versions(versionRow.id)
-      .then((res: any) => setVersions(res?.list || res || []))
-      .finally(() => setVersionLoading(false));
+      .then((res: any) => {
+        if (alive) setVersions(res?.list || res || []);
+      })
+      .finally(() => {
+        if (alive) setVersionLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [versionOpen, versionRow]);
 
   const openEdit = (row?: ContractTemplateRow) => {
@@ -75,6 +83,7 @@ export function Templates() {
   };
 
   const submit = async () => {
+    if (saving) return;
     const values = await form.validateFields();
     const problems = checkPlaceholders(values.content);
     const doSave = async () => {

@@ -55,11 +55,11 @@ impl LocalStore {
             .collect();
 
         let mut dmap: HashMap<String, Vec<RepaymentDetail>> = HashMap::new();
-        {
+        for chunk in ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> =
                 QueryBuilder::new("SELECT * FROM repayment_details WHERE agreement_id IN (");
             let mut sep = q.separated(", ");
-            for id in &ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(") ORDER BY period ASC, created_at ASC");
@@ -71,12 +71,12 @@ impl LocalStore {
         }
 
         let mut smap: HashMap<String, Value> = HashMap::new();
-        if !supplier_ids.is_empty() {
+        for chunk in supplier_ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "SELECT id, name, contact_name, contact_phone FROM suppliers WHERE id IN (",
             );
             let mut sep = q.separated(", ");
-            for id in &supplier_ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
@@ -96,12 +96,12 @@ impl LocalStore {
         }
 
         let mut cmap: HashMap<String, Value> = HashMap::new();
-        if !contract_ids.is_empty() {
+        for chunk in contract_ids.chunks(500) {
             let mut q: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "SELECT id, COALESCE(code, contract_code) AS code, name FROM contracts WHERE id IN (",
             );
             let mut sep = q.separated(", ");
-            for id in &contract_ids {
+            for id in chunk {
                 sep.push_bind(id);
             }
             sep.push_unseparated(")");
@@ -252,6 +252,20 @@ impl LocalStore {
         let contract_id = opt_str(data, "contractId").filter(|s| !s.is_empty());
         self.assert_contract_in_project_opt(contract_id.as_deref(), project_id, "关联合同")
             .await?;
+        let supplier_id = opt_str(data, "supplierId").filter(|s| !s.is_empty());
+        if let Some(ref sid) = supplier_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+            )
+            .bind(sid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+            }
+        }
         let details = data
             .get("details")
             .and_then(Value::as_array)
@@ -346,6 +360,21 @@ impl LocalStore {
         if data.get("contractId").is_some() {
             self.assert_contract_in_project_opt(next_contract_id.as_deref(), project_id, "关联合同")
                 .await?;
+        }
+        if data.get("supplierId").is_some() {
+            if let Some(ref sid) = opt_str(data, "supplierId").filter(|s| !s.is_empty()) {
+                let ok: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+                )
+                .bind(sid)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+                if ok.is_none() {
+                    return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+                }
+            }
         }
 
         let next_code = if let Some(c) = opt_str(data, "code").filter(|s| !s.is_empty()) {

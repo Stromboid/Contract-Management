@@ -1,7 +1,7 @@
 import { sanitizeHtml } from '@/utils/sanitizeHtml';
 import { formatAmount } from '@/utils/money';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Form, Input, InputNumber, Select, Space, Table, Typography, Modal } from 'antd';
 import { message, modal } from '@/utils/antdStatic';
 import type { ColumnsType } from 'antd/es/table';
@@ -152,6 +152,8 @@ export function SupplementDraft({ parent, open, onClose, onDone }: Props) {
   const [previewHtml, setPreviewHtml] = useState('');
   const [previewing, setPreviewing] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const ensureInflightRef = useRef<Promise<string | null> | null>(null);
 
   /** 原合同清单行 → 补充协议行（只读字段自动带出，剩余数量 = 数量 − 日报结算合计） */
   const toSuppRows = (orig: OrigRow[], settledMap: Map<string, number>): SuppRow[] =>
@@ -218,29 +220,35 @@ export function SupplementDraft({ parent, open, onClose, onDone }: Props) {
     })();
   }, [open, parent?.id]);
 
-  /** 创建补充协议草稿（仅首次），返回 id */
+  /** 创建补充协议草稿（仅首次，并发去重），返回 id */
   const ensureContract = async (): Promise<string | null> => {
     if (contractId) return contractId;
+    if (ensureInflightRef.current) return ensureInflightRef.current;
     if (!code || !parent?.id) return null;
-    setCreating(true);
-    try {
-      const created = (await contractApi.create({
-        code,
-        name: `${parent?.name ?? parent?.code ?? ''}之补充协议（${seq}）`,
-        typeCode: parent?.typeCode ?? undefined,
-        supplierId: parent?.supplierId ?? undefined,
-        templateId: parent?.templateId ?? undefined,
-        isSupplement: 'Y',
-        parentContractId: parent.id,
-        supplementTypeCode: suppType,
-        status: 'DRAFT',
-      })) as { id?: string } | undefined;
-      const id = created?.id ?? null;
-      setContractId(id);
-      return id;
-    } finally {
-      setCreating(false);
-    }
+    const req = (async () => {
+      setCreating(true);
+      try {
+        const created = (await contractApi.create({
+          code,
+          name: `${parent?.name ?? parent?.code ?? ''}之补充协议（${seq}）`,
+          typeCode: parent?.typeCode ?? undefined,
+          supplierId: parent?.supplierId ?? undefined,
+          templateId: parent?.templateId ?? undefined,
+          isSupplement: 'Y',
+          parentContractId: parent.id,
+          supplementTypeCode: suppType,
+          status: 'DRAFT',
+        })) as { id?: string } | undefined;
+        const id = created?.id ?? null;
+        setContractId(id);
+        return id;
+      } finally {
+        setCreating(false);
+        ensureInflightRef.current = null;
+      }
+    })();
+    ensureInflightRef.current = req;
+    return req;
   };
 
   /** 计算并组装 formData.supplement（已解析好的占位符值） */
@@ -336,19 +344,26 @@ export function SupplementDraft({ parent, open, onClose, onDone }: Props) {
   };
 
   const handleSave = async (): Promise<void> => {
-    const id = await ensureContract();
-    if (!id) { message.error('补充协议创建失败'); return; }
-    await persistFormData(id);
-    message.success('已保存补充协议内容');
+    if (saving || creating) return;
+    setSaving(true);
+    try {
+      const id = await ensureContract();
+      if (!id) { message.error('补充协议创建失败'); return; }
+      await persistFormData(id);
+      message.success('已保存补充协议内容');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handlePreview = async (): Promise<void> => {
-    const id = await ensureContract();
-    if (!id) { message.error('补充协议创建失败'); return; }
-    await persistFormData(id);
-    if (!parent?.templateId) { message.warning('原合同未关联模板，无法预览'); return; }
+    if (saving || creating || previewing || publishing) return;
     setPreviewing(true);
     try {
+      const id = await ensureContract();
+      if (!id) { message.error('补充协议创建失败'); return; }
+      await persistFormData(id);
+      if (!parent?.templateId) { message.warning('原合同未关联模板，无法预览'); return; }
       const res = (await templateApi.generate({ templateId: parent.templateId, contractId: id })) as
         | { html?: string }
         | undefined;
@@ -360,25 +375,31 @@ export function SupplementDraft({ parent, open, onClose, onDone }: Props) {
   };
 
   const handlePublish = async (): Promise<void> => {
-    const id = await ensureContract();
-    if (!id) { message.error('补充协议创建失败'); return; }
-    await persistFormData(id);
-    modal.confirm({
-      title: '发布补充协议',
-      content: '发布后该补充协议将进入「合同查询」列表，状态为待签章，合同类型与内容不可再修改。',
-      okText: '确认发布',
-      cancelText: '再检查一下',
-      onOk: async () => {
-        setPublishing(true);
-        try {
-          await contractApi.publish(id);
-          message.success('补充协议已发布');
-          onDone();
-        } finally {
-          setPublishing(false);
-        }
-      },
-    });
+    if (saving || creating || previewing || publishing) return;
+    setPublishing(true);
+    try {
+      const id = await ensureContract();
+      if (!id) { message.error('补充协议创建失败'); return; }
+      await persistFormData(id);
+      modal.confirm({
+        title: '发布补充协议',
+        content: '发布后该补充协议将进入「合同查询」列表，状态为待签章，合同类型与内容不可再修改。',
+        okText: '确认发布',
+        cancelText: '再检查一下',
+        onOk: async () => {
+          setPublishing(true);
+          try {
+            await contractApi.publish(id);
+            message.success('补充协议已发布');
+            onDone();
+          } finally {
+            setPublishing(false);
+          }
+        },
+      });
+    } finally {
+      setPublishing(false);
+    }
   };
 
   // ---- 空值守卫：parent 为 null（父组件初始状态）时不渲染任何依赖其字段的内容 ----
@@ -492,7 +513,7 @@ export function SupplementDraft({ parent, open, onClose, onDone }: Props) {
       styles={{ body: { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto' } }}
       footer={
         <Space style={{ float: 'right' }}>
-          <Button icon={<SaveOutlined />} loading={creating} onClick={handleSave}>保存</Button>
+          <Button icon={<SaveOutlined />} loading={creating || saving} onClick={handleSave}>保存</Button>
           <Button icon={<EyeOutlined />} loading={previewing} onClick={handlePreview}>预览</Button>
           <Button type="primary" icon={<SendOutlined />} loading={publishing} onClick={handlePublish}>发布（完成）</Button>
         </Space>

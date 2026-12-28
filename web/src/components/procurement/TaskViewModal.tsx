@@ -65,15 +65,24 @@ export function TaskViewModal({ task, open, onClose }: TaskViewModalProps) {
 
   useEffect(() => {
     if (!open || !task?.id) return;
+    let alive = true;
     setLoading(true);
     procurementTaskApi
       .detail(task.id)
-      .then((res: any) => setDetail(res?.data ?? res))
+      .then((res: any) => {
+        if (alive) setDetail(res?.data ?? res);
+      })
       .catch(() => {
+        if (!alive) return;
         setDetail(null);
         message.error('任务详情加载失败，请稍后重试');
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [open, task?.id]);
 
   /** 已完成阶段 → 可导出的模块文档列表 */

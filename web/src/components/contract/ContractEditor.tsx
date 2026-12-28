@@ -9,6 +9,7 @@ import { Uploader, UploadFile } from '@/components/Uploader';
 import { PAYMENT_MODE_OPTIONS, CUSTOM_PAYMENT_MODE } from '@/constants/paymentModes';
 import { LIST_PATHS } from '@/constants/listPaths';
 import { useEditorTab } from '@/hooks/useTabs';
+import { usePermission } from '@/hooks/usePermission';
 import { useContainerWidth } from '@/hooks/useContainerWidth';
 import { useAuthStore } from '@/store/auth';
 import { sanitizeHtml } from '@/utils/sanitizeHtml';
@@ -64,9 +65,17 @@ export function ContractEditor({ seed }: { seed: unknown }) {
   }, []);
 
   // 当前项目（用于编号第3段字母简称）
+  const canEdit = usePermission('contract:edit');
   const currentProjectId = useAuthStore((s) => s.currentProjectId);
   useEffect(() => {
-    if (currentProjectId) projectApi.detail(currentProjectId).then((res: any) => setCurrentProject(res));
+    if (!currentProjectId) return;
+    let alive = true;
+    projectApi.detail(currentProjectId).then((res: any) => {
+      if (alive) setCurrentProject(res);
+    });
+    return () => {
+      alive = false;
+    };
   }, [currentProjectId]);
 
   // 编辑态：整行（含 ext）回填；新建：默认值
@@ -94,14 +103,17 @@ export function ContractEditor({ seed }: { seed: unknown }) {
   }, [editing, form, extForm]);
 
   // 自动生成合同编号（类型/子类型/项目变化时刷新）
+  const [genCodeSeq] = useState(() => ({ current: 0 }));
   const genCode = async (typeCode?: string, subTypeCode?: string) => {
     if (editing) return; // 编辑态编号不可变更
+    const seq = ++genCodeSeq.current;
     try {
       const res = await contractApi.nextCode({
         typeCode: typeCode ?? form.getFieldValue('typeCode'),
         subTypeCode: subTypeCode ?? form.getFieldValue('subTypeCode'),
         projectId: currentProjectId,
       });
+      if (seq !== genCodeSeq.current) return;
       if (res?.code) {
         form.setFieldsValue({ code: res.code });
         setCodeStatus('success');
@@ -160,12 +172,12 @@ export function ContractEditor({ seed }: { seed: unknown }) {
   const submit = async () => {
     if (editing?.archivedAt) {
       message.error('合同已归档（单向归档），不能修改');
-      return;
+      return false;
     }
     const values = await form.validateFields();
     if (codeStatus === 'error') {
       message.error('合同编号已存在（合同编号全系统唯一），请修改');
-      return;
+      return false;
     }
     // 保存前强制查重（2026-12-20）：输入框的 400ms 防抖查重可能还没回来（刚粘贴就点保存），
     // codeStatus 仍是旧值/空 → 这里同步再查一次，命中即拦。
@@ -176,7 +188,7 @@ export function ContractEditor({ seed }: { seed: unknown }) {
           setCodeStatus('error');
           setCodeMsg('合同编号已存在（合同编号全系统唯一），请换一个编号');
           message.error('合同编号已存在（合同编号全系统唯一），请修改');
-          return;
+          return false;
         }
       } catch {
         /* 查重接口异常时不阻断（后端仍会兜底） */
@@ -189,15 +201,22 @@ export function ContractEditor({ seed }: { seed: unknown }) {
      * —— 故在这里拆开归位：主表字段提到 payload 顶层，比例留在 `ext` 里。
      * （两个都塞进 ext 会**静默丢失**：后端 `saveExt` 只认 `EXT_FIELDS` 白名单。）
      */
-    const extValues = extForm.getFieldsValue();
+    const extValues = extForm.getFieldsValue(true);
     // `currentPayRatio` 由服务端派生（见后端 `contract.service.syncPayRatio`），前端只展示、不回传
     const { paymentMode, settlementPayRatio, currentPayRatio: _derivedRatio, ...extRest } = extValues;
+    const fmtDate = (v: any) => (v && typeof v.format === 'function' ? v.format('YYYY-MM-DD') : v ?? null);
     const payload = {
       ...values,
       paymentMode,
       signDate: values.signDate ? values.signDate.format('YYYY-MM-DD') : null,
       attachments,
-      ext: { ...extRest, settlementPayRatio },
+      ext: {
+        ...extRest,
+        bidStartDate: fmtDate(extRest.bidStartDate),
+        bidWinDate: fmtDate(extRest.bidWinDate),
+        disclosureDate: fmtDate(extRest.disclosureDate),
+        settlementPayRatio,
+      },
       materialIds: editing ? undefined : materialIds, // 仅创建时派生清单
       // 乐观锁：编辑态必须回传 version，否则后端 assertVersion 抛 409
       version: editing ? (editing as any).version : undefined,
@@ -207,7 +226,6 @@ export function ContractEditor({ seed }: { seed: unknown }) {
       if (editing) await contractApi.update(editing.id, payload);
       else await contractApi.create(payload);
       message.success(editing ? '保存成功' : '保存成功，已按所选物资生成合同物资清单');
-      editorTab.closeEditor();
     } finally {
       setSaving(false);
     }
@@ -219,7 +237,7 @@ export function ContractEditor({ seed }: { seed: unknown }) {
       title={editing ? '编辑合同' : '新建合同'}
       saving={saving}
       dirty={dirty}
-      onSave={submit}
+      onSave={canEdit ? submit : undefined}
     >
       <Form form={form} component={false} onValuesChange={() => setDirty(true)}>
         {editing?.archivedAt && (
@@ -337,7 +355,7 @@ export function ContractEditor({ seed }: { seed: unknown }) {
                       <Form.Item name="remark" label="备注"><TextArea rows={2} style={{ width: '100%' }} /></Form.Item>
                     </Col>
                     <Col xs={24}>
-                      <Form.Item label="附件"><Uploader value={attachments} onChange={setAttachments} /></Form.Item>
+                      <Form.Item label="附件"><Uploader value={attachments} onChange={(next) => { setAttachments(next); setDirty(true); }} /></Form.Item>
                     </Col>
                     {/* 需求 2.3：合同条款 —— 四种类型分别下拉选择已维护的条款 */}
                     <Col xs={24}>

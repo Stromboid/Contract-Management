@@ -57,8 +57,8 @@ pub fn round4(n: Option<f64>) -> f64 {
 
 // ---- 中文大写 ----
 const DIGIT: [&str; 10] = ["零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"];
-// 组单位(元/万/亿/兆) 与 组内单位(拾/佰/仟)
-const GROUP_UNIT: [&str; 4] = ["", "万", "亿", "兆"];
+// 组单位(元/万/亿/兆/京/垓) 与 组内单位(拾/佰/仟)
+const GROUP_UNIT: [&str; 6] = ["", "万", "亿", "兆", "京", "垓"];
 const INNER_UNIT: [&str; 4] = ["", "拾", "佰", "仟"];
 
 /// 单个 4 位组转中文（组内空位合并为一个「零」，不处理跨组补零）
@@ -115,7 +115,7 @@ fn convert_integer(num: f64) -> String {
             out.push('零');
         }
         out.push_str(&section_to_chinese(section));
-        out.push_str(GROUP_UNIT[i]);
+        out.push_str(GROUP_UNIT.get(i).copied().unwrap_or(""));
         need_zero = false;
     }
     out
@@ -137,6 +137,9 @@ pub fn amount_to_chinese_capital(input: &str) -> String {
 
     // cents = Math.round(Number(String(n)+'e2'))
     let cents = js_math_round(js_number_parse(&format!("{}e2", js_number_to_string(n))));
+    if !cents.is_finite() {
+        return format!("{}零元整", if neg { "负" } else { "" });
+    }
     let jiao = ((cents / 10.0).floor() % 10.0) as u32;
     let fen = (cents % 10.0) as u32;
     let int_part = (cents / 100.0).floor();
@@ -218,5 +221,8 @@ mod tests {
         assert_eq!(amount_to_chinese_capital("0.5"), "伍角");
         assert_eq!(amount_to_chinese_capital("0.05"), "伍分");
         assert_eq!(amount_to_chinese_capital("10.1"), "壹拾元壹角整");
+        assert!(!amount_to_chinese_capital("10000000000000000").is_empty());
+        assert_eq!(amount_to_chinese_capital("1e25"), "零元整");
+        assert_eq!(amount_to_chinese_capital("-1e25"), "负零元整");
     }
 }

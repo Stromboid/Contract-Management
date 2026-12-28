@@ -276,24 +276,26 @@ impl LocalStore {
         }
 
         if !ids.is_empty() {
-            let mut rqb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-                "SELECT material_base_id, COUNT(*) as cnt FROM contract_materials WHERE deleted = 0 AND material_base_id IN (",
-            );
-            for (idx, id) in ids.iter().enumerate() {
-                if idx > 0 {
-                    rqb.push(", ");
-                }
-                rqb.push_bind(id.clone());
-            }
-            rqb.push(") GROUP BY material_base_id");
-            let ref_rows = rqb.build().fetch_all(&self.pool).await.map_err(db_err)?;
             let mut ref_map: HashMap<String, i64> = HashMap::new();
-            for rr in ref_rows {
-                if let (Ok(mid), Ok(cnt)) = (
-                    rr.try_get::<String, _>("material_base_id"),
-                    rr.try_get::<i64, _>("cnt"),
-                ) {
-                    ref_map.insert(mid, cnt);
+            for chunk in ids.chunks(500) {
+                let mut rqb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                    "SELECT material_base_id, COUNT(*) as cnt FROM contract_materials WHERE deleted = 0 AND material_base_id IN (",
+                );
+                for (idx, id) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        rqb.push(", ");
+                    }
+                    rqb.push_bind(id.clone());
+                }
+                rqb.push(") GROUP BY material_base_id");
+                let ref_rows = rqb.build().fetch_all(&self.pool).await.map_err(db_err)?;
+                for rr in ref_rows {
+                    if let (Ok(mid), Ok(cnt)) = (
+                        rr.try_get::<String, _>("material_base_id"),
+                        rr.try_get::<i64, _>("cnt"),
+                    ) {
+                        *ref_map.entry(mid).or_insert(0) += cnt;
+                    }
                 }
             }
             for item in &mut list {
@@ -518,15 +520,19 @@ impl LocalStore {
             .ok_or_else(|| DomainError::NotFound("物资基础信息不存在".into()))?;
         let next = if existing.status == 1 { 0 } else { 1 };
         let now = now_ms();
-        sqlx::query(
-            "UPDATE material_bases SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE material_bases SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next)
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("数据已被其他用户修改，请刷新后重试".into()));
+        }
         self.get_material_base(id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换物资状态后读取失败".into()))
@@ -583,14 +589,17 @@ impl LocalStore {
             }
         }
         let now = now_ms();
-        sqlx::query(
-            "UPDATE material_bases SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE material_bases SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("物资基础信息不存在".into()));
+        }
         Ok(true)
     }
 
@@ -1194,6 +1203,7 @@ impl LocalStore {
         .await
         .map_err(db_err)?;
 
+        self.b2_sync_ledger_by_contract(&contract_id).await?;
         self.get_contract_material_by_id(&id)
             .await?
             .ok_or_else(|| DomainError::Internal("创建合同物资清单行后读取失败".into()))
@@ -1300,6 +1310,7 @@ impl LocalStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::Conflict("数据已被其他用户修改，请刷新后重试".into()));
         }
+        self.b2_sync_ledger_by_contract(&existing.contract_id).await?;
         self.get_contract_material_by_id(id)
             .await?
             .ok_or_else(|| DomainError::Internal("更新合同物资清单行后读取失败".into()))
@@ -1317,14 +1328,18 @@ impl LocalStore {
         self.assert_contract_in_project(&existing.contract_id, project_id)
             .await?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE contract_materials SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contract_materials SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("合同物资清单行不存在".into()));
+        }
+        self.b2_sync_ledger_by_contract(&existing.contract_id).await?;
         Ok(true)
     }
 
@@ -1354,20 +1369,24 @@ impl LocalStore {
         }
 
         if let Some(pid) = project_id {
-            let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-                "SELECT cm.id FROM contract_materials cm JOIN contracts c ON c.id = cm.contract_id WHERE cm.deleted = 0 AND c.deleted = 0 AND c.project_id = ",
-            );
-            qb.push_bind(pid.to_string());
-            qb.push(" AND cm.id IN (");
-            for (idx, id) in uniq_ids.iter().enumerate() {
-                if idx > 0 {
-                    qb.push(", ");
+            let uniq_vec: Vec<String> = uniq_ids.iter().cloned().collect();
+            let mut owned_count = 0usize;
+            for chunk in uniq_vec.chunks(500) {
+                let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                    "SELECT cm.id FROM contract_materials cm JOIN contracts c ON c.id = cm.contract_id WHERE cm.deleted = 0 AND c.deleted = 0 AND c.project_id = ",
+                );
+                qb.push_bind(pid.to_string());
+                qb.push(" AND cm.id IN (");
+                for (idx, id) in chunk.iter().enumerate() {
+                    if idx > 0 {
+                        qb.push(", ");
+                    }
+                    qb.push_bind(id.clone());
                 }
-                qb.push_bind(id.clone());
+                qb.push(")");
+                owned_count += qb.build().fetch_all(&self.pool).await.map_err(db_err)?.len();
             }
-            qb.push(")");
-            let owned_rows = qb.build().fetch_all(&self.pool).await.map_err(db_err)?;
-            if owned_rows.len() != uniq_ids.len() {
+            if owned_count != uniq_ids.len() {
                 return Err(DomainError::NotFound("合同物资清单行不存在".into()));
             }
         }
@@ -1375,7 +1394,7 @@ impl LocalStore {
         let now = now_ms();
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         for (id, sort) in pairs {
-            sqlx::query("UPDATE contract_materials SET sort_order = ?, synced = 0, updated_at = ? WHERE id = ?")
+            sqlx::query("UPDATE contract_materials SET sort_order = ?, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0")
                 .bind(sort)
                 .bind(now)
                 .bind(&id)
@@ -1442,6 +1461,7 @@ impl LocalStore {
             .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
+        self.b2_sync_ledger_by_contract(&cid).await?;
         Ok(json!({ "created": bases.len(), "removed": true }))
     }
 
@@ -1743,6 +1763,7 @@ impl LocalStore {
             .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
+        self.b2_sync_ledger_by_contract(&cid).await?;
         Ok(json!({ "total": total_rows, "created": created, "updated": 0, "errors": [] }))
     }
 }

@@ -127,11 +127,14 @@ impl LocalStore {
         }
         if source_code.is_some() {
             conds.push("a.source_code = ?".to_string());
-        } else if let Some(ref dir) = direction {
+        }
+        if let Some(ref dir) = direction {
             if dir.eq_ignore_ascii_case("IN") {
                 conds.push("a.source_code IN ('PURCHASE','TRANSFER_IN')".to_string());
             } else if dir.eq_ignore_ascii_case("OUT") {
                 conds.push("a.source_code IN ('TRANSFER_OUT','DISPOSE_SALE','DISPOSE_RENT')".to_string());
+            } else if dir.eq_ignore_ascii_case("FEE") {
+                conds.push("a.source_code IN ('TRANSFER_IN_FEE','MAINTENANCE')".to_string());
             }
         }
         if cat_l1.is_some() {
@@ -215,6 +218,34 @@ impl LocalStore {
 
     pub async fn create_asset(&self, project_id: &str, input: &Value) -> DomainResult<AssetLedger> {
         let source_code = opt_str(input, &["sourceCode"]);
+        let supplier_id = opt_str(input, &["supplierId"]);
+        if let Some(ref sid) = supplier_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+            )
+            .bind(sid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+            }
+        }
+        let receipt_order_id = opt_str(input, &["receiptOrderId"]);
+        if let Some(ref roid) = receipt_order_id {
+            let ok: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM receipt_orders WHERE id = ? AND project_id = ? AND deleted = 0",
+            )
+            .bind(roid)
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if ok.is_none() {
+                return Err(DomainError::BadRequest("关联收货单不存在或不属于当前项目".into()));
+            }
+        }
         let qty = num_from_val(input.get("qty"));
         let price = num_from_val(input.get("price"));
         let in_use_qty = num_from_val(input.get("inUseQty"));
@@ -277,7 +308,7 @@ impl LocalStore {
         .bind(qty)
         .bind(price)
         .bind(total_amount)
-        .bind(opt_str(input, &["supplierId"]))
+        .bind(&supplier_id)
         .bind(opt_str(input, &["receiveUnit"]))
         .bind(opt_str(input, &["responsible"]))
         .bind(in_use_qty)
@@ -294,7 +325,7 @@ impl LocalStore {
         .bind(original_total)
         .bind(transfer_out_price)
         .bind(transfer_out_amount)
-        .bind(opt_str(input, &["receiptOrderId"]))
+        .bind(&receipt_order_id)
         .bind(opt_str(input, &["receiptDetailId"]))
         .bind(now)
         .bind(now)
@@ -345,6 +376,21 @@ impl LocalStore {
         };
 
         let source_code = pick_s("sourceCode", existing.source_code);
+        if input.get("supplierId").is_some() {
+            if let Some(ref sid) = opt_str(input, &["supplierId"]) {
+                let ok: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM suppliers WHERE id = ? AND (project_id IS NULL OR project_id = ?) AND deleted = 0",
+                )
+                .bind(sid)
+                .bind(project_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+                if ok.is_none() {
+                    return Err(DomainError::BadRequest("关联供应商不存在或不属于当前项目".into()));
+                }
+            }
+        }
         let qty = pick_f("qty", existing.qty);
         let price = pick_f("price", existing.price);
         let in_use_qty = pick_f("inUseQty", existing.in_use_qty);
@@ -391,7 +437,7 @@ impl LocalStore {
         };
         let now = now_ms();
 
-        sqlx::query(
+        let res = sqlx::query(
             r#"UPDATE asset_ledgers SET
                 date = ?, source_code = ?, category_l1_code = ?, category_focus_code = ?,
                 name = ?, spec = ?, unit = ?, qty = ?, price = ?, total_amount = ?,
@@ -401,7 +447,7 @@ impl LocalStore {
                 remark = ?, turnover_count = ?, original_price = ?, original_total = ?,
                 transfer_out_price = ?, transfer_out_amount = ?,
                 version = version + 1, synced = 0, updated_at = ?
-               WHERE id = ? AND project_id = ?"#,
+               WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0"#,
         )
         .bind(date)
         .bind(source_code)
@@ -433,9 +479,13 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(project_id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("数据已被他人修改，请刷新后重试".into()));
+        }
 
         self.get_asset(project_id, id)
             .await?
@@ -448,15 +498,21 @@ impl LocalStore {
             .await?
             .ok_or_else(|| DomainError::NotFound("资产台账记录不存在".into()))?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .bind(project_id)
+        .bind(item.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "资产台账记录已被其他用户修改，请刷新后重试".into(),
+            ));
+        }
         Ok(item)
     }
 
@@ -469,7 +525,8 @@ impl LocalStore {
         let start_ms = start_date
             .and_then(|s| parse_date_ms(Some(&json!(s))).ok().flatten());
         let end_ms = end_date
-            .and_then(|s| parse_date_ms(Some(&json!(s))).ok().flatten());
+            .and_then(|s| parse_date_ms(Some(&json!(s))).ok().flatten())
+            .map(|ms| if ms % 86_400_000 == 0 { ms + 86_399_999 } else { ms });
 
         let rows = sqlx::query(
             "SELECT source_code, qty, total_amount, date, created_at FROM asset_ledgers WHERE project_id = ? AND deleted = 0",
@@ -484,6 +541,8 @@ impl LocalStore {
         let mut out_qty = 0.0_f64;
         let mut out_amount = 0.0_f64;
         let mut fee_amount = 0.0_f64;
+        let mut unknown_qty = 0.0_f64;
+        let mut unknown_amount = 0.0_f64;
         let mut by_source: HashMap<String, (f64, f64)> = HashMap::new();
 
         for r in rows {
@@ -529,15 +588,25 @@ impl LocalStore {
                 "TRANSFER_IN_FEE" | "MAINTENANCE" => {
                     fee_amount += amt;
                 }
-                _ => {}
+                _ => {
+                    unknown_qty += qty;
+                    unknown_amount += amt;
+                }
             }
         }
 
         let sources: Vec<Value> = by_source
             .into_iter()
             .map(|(k, (q, a))| {
+                let dir = match k.as_str() {
+                    "PURCHASE" | "TRANSFER_IN" => "IN",
+                    "TRANSFER_OUT" | "DISPOSE_SALE" | "DISPOSE_RENT" => "OUT",
+                    "TRANSFER_IN_FEE" | "MAINTENANCE" => "FEE",
+                    _ => "UNKNOWN",
+                };
                 json!({
                     "sourceCode": k,
+                    "direction": dir,
                     "qty": calc_round2(Some(q)),
                     "totalAmount": calc_round2(Some(a)),
                 })
@@ -552,6 +621,8 @@ impl LocalStore {
             "outAmount": calc_round2(Some(out_amount)),
             "netQty": calc_round2(Some(in_qty - out_qty)),
             "feeAmount": calc_round2(Some(fee_amount)),
+            "unknownQty": calc_round2(Some(unknown_qty)),
+            "unknownAmount": calc_round2(Some(unknown_amount)),
             "bySource": sources,
             "startDate": start_date,
             "endDate": end_date,

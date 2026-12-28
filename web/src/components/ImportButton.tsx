@@ -25,6 +25,7 @@ export interface ImportResult {
   total?: number;
   created?: number;
   updated?: number;
+  message?: string;
   errors?: (ImportRowError | string)[];
   /** 预校验结果：校验是否全部通过 */
   valid?: boolean;
@@ -371,12 +372,14 @@ export function ImportButton({
         ) : (
           <div style={{ padding: '8px 0' }}>
             <Alert
-              type={errCount ? 'warning' : 'success'}
+              type={errCount || result?.failCount ? 'warning' : result?.status === 'FAILED' ? 'error' : 'success'}
               showIcon
               message={
-                errCount
-                  ? `导入未完成：${errCount} 行校验失败，已全部回滚，未写入任何数据`
-                  : `导入完成：新增 ${result?.created ?? result?.successCount ?? 0}${result?.updated != null ? `，更新 ${result?.updated}` : ''}`
+                errCount || result?.failCount
+                  ? `导入未完成：${errCount || result?.failCount} 行校验失败，已全部回滚，未写入任何数据`
+                  : result?.status === 'FAILED'
+                    ? result?.message || '后台导入失败，未写入任何数据'
+                    : `导入完成：新增 ${result?.created ?? result?.successCount ?? 0}${result?.updated != null ? `，更新 ${result?.updated}` : ''}`
               }
               style={{ marginBottom: 12 }}
             />

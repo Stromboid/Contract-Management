@@ -151,3 +151,318 @@ async fn pg_prisma_migration_bridge_and_seed_if_env_set() {
     // 幂等 Seed
     seed_postgres(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn reconcile_pending_deletes_staging_file_in_sqlite() {
+    let dir = std::env::temp_dir().join(format!("cms-reconcile-{}", uuid::Uuid::new_v4()));
+    let storage = LocalFsStorage::new(&dir);
+    storage.ensure_ready().await.unwrap();
+
+    let src = dir.join("src.bin");
+    tokio::fs::write(&src, b"pending-data").await.unwrap();
+    let staged = storage.stage_from_file(".staging/old-1.bin", &src).await.unwrap();
+    assert!(storage.size(&staged.staging_key).await.unwrap().is_some());
+
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query(
+        r#"CREATE TABLE cms_attachment_blobs (
+            id TEXT PRIMARY KEY,
+            storage_key TEXT UNIQUE NOT NULL,
+            staging_key TEXT,
+            driver TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            project_id TEXT,
+            uploader_id TEXT,
+            idempotency_key TEXT,
+            original_name TEXT,
+            mime_declared TEXT,
+            committed_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let meta = MetaDb::Sqlite(pool.clone());
+    meta.insert_pending(
+        "id-1",
+        "files/final-1.bin",
+        &staged.staging_key,
+        "local",
+        staged.size,
+        &staged.sha256,
+        cms_storage::PendingBlobMeta {
+            original_name: Some("src.bin"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // 使记录过期（updated_at = 0）
+    sqlx::query("UPDATE cms_attachment_blobs SET updated_at = 0 WHERE id = 'id-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let fixed = meta.reconcile_pending(&storage, 60).await.unwrap();
+    assert_eq!(fixed, 0);
+    // DB 记录和暂存文件都必须被清理
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cms_attachment_blobs WHERE id = 'id-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert!(storage.size(&staged.staging_key).await.unwrap().is_none());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn mark_restored_committed_updates_size_and_sha_on_existing_committed_row() {
+    let dir = std::env::temp_dir().join(format!("cms-restore-upd-{}", uuid::Uuid::new_v4()));
+    let storage = LocalFsStorage::new(&dir);
+    storage.ensure_ready().await.unwrap();
+
+    let src = dir.join("new.bin");
+    tokio::fs::write(&src, b"new-content-12345").await.unwrap();
+    let staged = storage.stage_from_file(".staging/r1.bin", &src).await.unwrap();
+    storage.promote(&staged.staging_key, "p/1/a.bin").await.unwrap();
+
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query(
+        r#"CREATE TABLE cms_attachment_blobs (
+            id TEXT PRIMARY KEY,
+            storage_key TEXT UNIQUE NOT NULL,
+            staging_key TEXT,
+            driver TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            project_id TEXT,
+            uploader_id TEXT,
+            idempotency_key TEXT,
+            original_name TEXT,
+            mime_declared TEXT,
+            committed_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let meta = MetaDb::Sqlite(pool);
+    meta.insert_pending("old-id", "p/1/a.bin", ".staging/old.bin", "local", 3, "oldsha", cms_storage::PendingBlobMeta::default())
+        .await
+        .unwrap();
+    meta.mark_committed("old-id").await.unwrap();
+    meta.mark_restored_committed("p/1/a.bin", staged.size, &staged.sha256)
+        .await
+        .unwrap();
+
+    let report = meta.verify(&storage, true).await.unwrap();
+    assert!(report.missing.is_empty());
+    assert!(report.size_mismatch.is_empty());
+    assert!(report.checksum_mismatch.is_empty());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn restore_attachments_rolls_back_on_partial_failure() {
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("cms-restore-rb-{}", uuid::Uuid::new_v4()));
+    let backup_dir = dir.join("backup");
+    let att_dir = backup_dir.join("attachments/p/1");
+    tokio::fs::create_dir_all(&att_dir).await.unwrap();
+    let payload = b"first-attachment-bytes";
+    tokio::fs::write(att_dir.join("ok.bin"), payload).await.unwrap();
+    let sha1 = hex::encode(Sha256::digest(payload));
+
+    let entries = vec![
+        cms_storage::backup::BackupFileEntry {
+            storage_key: "p/1/ok.bin".into(),
+            size_bytes: payload.len() as u64,
+            sha256: sha1,
+        },
+        cms_storage::backup::BackupFileEntry {
+            storage_key: "p/1/missing.bin".into(),
+            size_bytes: 10,
+            sha256: "deadbeef".into(),
+        },
+    ];
+    let list_sha = hex::encode(Sha256::digest(serde_json::to_vec(&entries).unwrap()));
+    let manifest = cms_storage::backup::BackupManifest {
+        version: 1,
+        created_at: "2026-12-26T00:00:00Z".into(),
+        db_file: "db-snapshot.json".into(),
+        db_sha256: "00".into(),
+        driver: "local".into(),
+        attachments_manifest_sha256: list_sha,
+        attachments_count: 2,
+        attachments: entries,
+    };
+    tokio::fs::write(
+        backup_dir.join("backup-manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let storage_root = dir.join("storage");
+    let storage = LocalFsStorage::new(&storage_root);
+    storage.ensure_ready().await.unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"CREATE TABLE cms_attachment_blobs (
+            id TEXT PRIMARY KEY,
+            storage_key TEXT UNIQUE NOT NULL,
+            staging_key TEXT,
+            driver TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            project_id TEXT,
+            uploader_id TEXT,
+            idempotency_key TEXT,
+            original_name TEXT,
+            mime_declared TEXT,
+            committed_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let meta = MetaDb::Sqlite(pool.clone());
+    let err = cms_storage::backup::restore_attachments(&backup_dir, &storage, &meta)
+        .await
+        .unwrap_err();
+    assert!(err.contains("缺失附件文件"), "unexpected err: {}", err);
+
+    // First attachment must have been rolled back from storage and metadata
+    assert!(!storage_root.join("p/1/ok.bin").exists());
+    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cms_attachment_blobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 0);
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn restore_attachments_rejects_existing_committed_key_without_deleting_it() {
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("cms_restore_existing_{}", uuid::Uuid::new_v4()));
+    let backup_dir = dir.join("backup");
+    let storage_root = dir.join("storage");
+    tokio::fs::create_dir_all(backup_dir.join("attachments/p/1"))
+        .await
+        .unwrap();
+
+    let payload = b"new backup bytes";
+    let sha = hex::encode(Sha256::digest(payload));
+    tokio::fs::write(backup_dir.join("attachments/p/1/exist.bin"), payload)
+        .await
+        .unwrap();
+
+    let entries = vec![cms_storage::backup::BackupFileEntry {
+        storage_key: "p/1/exist.bin".into(),
+        size_bytes: payload.len() as u64,
+        sha256: sha,
+    }];
+    let list_sha = hex::encode(Sha256::digest(serde_json::to_vec(&entries).unwrap()));
+    let manifest = cms_storage::backup::BackupManifest {
+        version: 1,
+        created_at: "2026-12-26T00:00:00Z".into(),
+        db_file: "db-snapshot.json".into(),
+        db_sha256: "00".into(),
+        driver: "local".into(),
+        attachments_manifest_sha256: list_sha,
+        attachments_count: 1,
+        attachments: entries,
+    };
+    tokio::fs::write(
+        backup_dir.join("backup-manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let storage = LocalFsStorage::new(&storage_root);
+    storage.ensure_ready().await.unwrap();
+    tokio::fs::create_dir_all(storage_root.join("p/1")).await.unwrap();
+    tokio::fs::write(storage_root.join("p/1/exist.bin"), b"existing committed bytes")
+        .await
+        .unwrap();
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"CREATE TABLE cms_attachment_blobs (
+            id TEXT PRIMARY KEY,
+            storage_key TEXT UNIQUE NOT NULL,
+            staging_key TEXT,
+            driver TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            status TEXT NOT NULL,
+            project_id TEXT,
+            uploader_id TEXT,
+            idempotency_key TEXT,
+            original_name TEXT,
+            mime_declared TEXT,
+            committed_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let meta = MetaDb::Sqlite(pool);
+    meta.insert_pending(
+        "existing-row",
+        "p/1/exist.bin",
+        ".staging/existing",
+        "local",
+        24,
+        "deadbeef",
+        cms_storage::PendingBlobMeta::default(),
+    )
+    .await
+    .unwrap();
+    meta.mark_committed("existing-row").await.unwrap();
+
+    let err = cms_storage::backup::restore_attachments(&backup_dir, &storage, &meta)
+        .await
+        .unwrap_err();
+    assert!(err.contains("拒绝覆盖"), "unexpected err: {}", err);
+    assert!(storage_root.join("p/1/exist.bin").exists());
+    assert_eq!(
+        tokio::fs::read(storage_root.join("p/1/exist.bin"))
+            .await
+            .unwrap(),
+        b"existing committed bytes"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

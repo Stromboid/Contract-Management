@@ -185,6 +185,7 @@ impl SyncEntityAdapter for ContractSyncAdapter {
             let deleted: i64 = if remote.deleted { 1 } else { 0 };
             let code = payload_opt_str(p, "code").or_else(|| payload_opt_str(p, "contractCode"));
             let amount = payload_opt_f64(p, "amount").or_else(|| payload_opt_f64(p, "contractAmount"));
+            let mut tx = store.pool.begin().await.map_err(|e| e.to_string())?;
             sqlx::query(
                 r#"INSERT INTO contracts (
                     id, project_id, code, contract_code, name, type_code, sub_type_code, supplier_id,
@@ -311,7 +312,7 @@ impl SyncEntityAdapter for ContractSyncAdapter {
             .bind(deleted)
             .bind(remote.updated_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -343,14 +344,14 @@ impl SyncEntityAdapter for ContractSyncAdapter {
                 .bind(payload_opt_str(ext, "complaint"))
                 .bind(payload_ts_ms(ext, "createdAt", remote.updated_at))
                 .bind(payload_ts_ms(ext, "updatedAt", remote.updated_at))
-                .execute(&store.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
             }
             if let Some(atts) = p.get("attachments").and_then(|v| v.as_array()) {
                 sqlx::query("DELETE FROM contract_attachments WHERE contract_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 for a in atts {
@@ -364,7 +365,7 @@ impl SyncEntityAdapter for ContractSyncAdapter {
                     .bind(payload_str(a, "url", "/"))
                     .bind(payload_opt_i64(a, "size"))
                     .bind(payload_ts_ms(a, "createdAt", remote.updated_at))
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 }
@@ -372,7 +373,7 @@ impl SyncEntityAdapter for ContractSyncAdapter {
             if let Some(pools) = p.get("materialPools").and_then(|v| v.as_array()) {
                 sqlx::query("DELETE FROM contract_material_pools WHERE contract_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 for mp in pools {
@@ -386,7 +387,7 @@ impl SyncEntityAdapter for ContractSyncAdapter {
                     .bind(payload_opt_i64(mp, "sortOrder").unwrap_or(0))
                     .bind(payload_ts_ms(mp, "createdAt", remote.updated_at))
                     .bind(payload_ts_ms(mp, "updatedAt", remote.updated_at))
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 }
@@ -394,7 +395,7 @@ impl SyncEntityAdapter for ContractSyncAdapter {
             if let Some(drafts) = p.get("draftMaterials").and_then(|v| v.as_array()) {
                 sqlx::query("DELETE FROM contract_draft_materials WHERE contract_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 for dm in drafts {
@@ -416,11 +417,12 @@ impl SyncEntityAdapter for ContractSyncAdapter {
                     .bind(payload_opt_i64(dm, "sortOrder").unwrap_or(0))
                     .bind(payload_ts_ms(dm, "createdAt", remote.updated_at))
                     .bind(payload_ts_ms(dm, "updatedAt", remote.updated_at))
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 }
             }
+            tx.commit().await.map_err(|e| e.to_string())?;
             Ok(())
         })
     }
@@ -734,6 +736,7 @@ impl SyncEntityAdapter for ReceiptOrderSyncAdapter {
         Box::pin(async move {
             let p = &remote.payload;
             let deleted: i64 = if remote.deleted { 1 } else { 0 };
+            let mut tx = store.pool.begin().await.map_err(|e| e.to_string())?;
             sqlx::query(
                 "INSERT INTO receipt_orders (
                     id, project_id, order_no, supplier_id, supplier_name, supplier_type, supply_unit_id,
@@ -792,14 +795,14 @@ impl SyncEntityAdapter for ReceiptOrderSyncAdapter {
             .bind(deleted)
             .bind(remote.updated_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
 
             if let Some(details) = p.get("details").and_then(|v| v.as_array()) {
                 sqlx::query("DELETE FROM receipt_order_details WHERE order_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 for (i, d) in details.iter().enumerate() {
@@ -831,11 +834,12 @@ impl SyncEntityAdapter for ReceiptOrderSyncAdapter {
                     .bind(payload_opt_i64(d, "sortOrder").unwrap_or((i + 1) as i64))
                     .bind(remote.updated_at)
                     .bind(remote.updated_at)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 }
             }
+            tx.commit().await.map_err(|e| e.to_string())?;
             Ok(())
         })
     }
@@ -904,6 +908,7 @@ impl SyncEntityAdapter for SettlementSyncAdapter {
         Box::pin(async move {
             let p = &remote.payload;
             let deleted: i64 = if remote.deleted { 1 } else { 0 };
+            let mut tx = store.pool.begin().await.map_err(|e| e.to_string())?;
             sqlx::query(
                 "INSERT INTO settlements (id, project_id, contract_id, code, type_code, amount, deduct_amount, actual_amount, settle_date, status_code, remark, version, synced, deleted, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
@@ -929,14 +934,14 @@ impl SyncEntityAdapter for SettlementSyncAdapter {
             .bind(deleted)
             .bind(remote.updated_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
 
             if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
                 sqlx::query("DELETE FROM settlement_items WHERE settlement_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 for (i, it) in items.iter().enumerate() {
@@ -957,11 +962,12 @@ impl SyncEntityAdapter for SettlementSyncAdapter {
                     .bind(payload_opt_i64(it, "sortOrder").unwrap_or((i + 1) as i64))
                     .bind(payload_opt_i64(it, "version").unwrap_or(0))
                     .bind(remote.updated_at)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 }
             }
+            tx.commit().await.map_err(|e| e.to_string())?;
             Ok(())
         })
     }
@@ -1130,6 +1136,7 @@ impl SyncEntityAdapter for FinalSettlementSyncAdapter {
         Box::pin(async move {
             let p = &remote.payload;
             let deleted: i64 = if remote.deleted { 1 } else { 0 };
+            let mut tx = store.pool.begin().await.map_err(|e| e.to_string())?;
             sqlx::query(
                 "INSERT INTO final_settlements (
                     id, project_id, contract_id, code, status_code, settled_at,
@@ -1161,14 +1168,14 @@ impl SyncEntityAdapter for FinalSettlementSyncAdapter {
             .bind(deleted)
             .bind(remote.updated_at)
             .bind(remote.updated_at)
-            .execute(&store.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
 
             if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
                 sqlx::query("DELETE FROM final_settlement_items WHERE final_settlement_id = ?")
                     .bind(&remote.entity_id)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 for (i, it) in items.iter().enumerate() {
@@ -1183,11 +1190,12 @@ impl SyncEntityAdapter for FinalSettlementSyncAdapter {
                     .bind(payload_opt_str(it, "settlementId"))
                     .bind(payload_opt_i64(it, "sortOrder").unwrap_or((i + 1) as i64))
                     .bind(remote.updated_at)
-                    .execute(&store.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
                 }
             }
+            tx.commit().await.map_err(|e| e.to_string())?;
             let _ = fmt_ms(remote.updated_at);
             Ok(())
         })

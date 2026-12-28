@@ -7,6 +7,8 @@ import { useAuthStore } from '@/store/auth';
 import { useModuleDelete, moduleStatusOf, type ModuleListRow } from '@/components/procurement/ModuleListPage';
 import { exportTaskModuleWord } from '@/utils/procurementTaskDocs';
 import { useEditorTab, useTabRefresh } from '@/hooks/useTabs';
+import { usePermission } from '@/hooks/usePermission';
+import { useTabsStore } from '@/store/tabs';
 import { editorTabKey } from '@/utils/tabs';
 
 /**
@@ -121,22 +123,34 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
     projectAddress?: string;
   }>({});
 
+  const canEdit = usePermission('procurement:edit');
   const currentTask = detail?.task ?? null;
-  const editable = !!detail && (detail.editable || (detail.published && reEditing));
+  const editable = canEdit && !!detail && (detail.editable || (detail.published && reEditing));
 
   useEffect(() => {
     if (!currentProjectId) return;
+    let alive = true;
     projectApi
       .detail(currentProjectId)
-      .then((res: any) => setProject(res ?? {}))
-      .catch(() => setProject({}));
+      .then((res: any) => {
+        if (alive) setProject(res ?? {});
+      })
+      .catch(() => {
+        if (alive) setProject({});
+      });
+    return () => {
+      alive = false;
+    };
   }, [currentProjectId]);
 
+  const loadSeqRef = useRef(0);
   const loadDetail = useCallback(
     (id: string) => {
+      const seq = ++loadSeqRef.current;
       setDetailLoading(true);
-      load(id)
+      return load(id)
         .then((res) => {
+          if (seq !== loadSeqRef.current) return;
           const d = res;
           setDetail(d);
           if (d && onLoaded) onLoaded(d, setForm);
@@ -145,10 +159,13 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
           reEditRef.current = false;
         })
         .catch(() => {
+          if (seq !== loadSeqRef.current) return;
           setDetail(null);
           setForm(emptyForm);
         })
-        .finally(() => setDetailLoading(false));
+        .finally(() => {
+          if (seq === loadSeqRef.current) setDetailLoading(false);
+        });
     },
     [load, initForm, onLoaded, emptyForm],
   );
@@ -193,12 +210,16 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
   };
 
   const handleSave = async () => {
-    if (!taskId) return;
+    if (!taskId || saving) return false;
+    if (detailLoading) {
+      message.warning('详情正在加载中，请稍后再试');
+      return false;
+    }
     setSaving(true);
     try {
       await save(taskId, withVersion(buildSavePayload(form)));
       message.success('已保存');
-      loadDetail(taskId);
+      await loadDetail(taskId);
       setDirty(false);
       setListRefresh((x) => x + 1);
     } finally {
@@ -216,7 +237,7 @@ export function useProcurementStageForm<TDetail extends StageFormDetailBase, TFo
   };
 
   const handlePublish = async () => {
-    if (!taskId) return;
+    if (!taskId || publishing) return;
     setPublishing(true);
     try {
       await save(taskId, withVersion(buildSavePayload(form)));

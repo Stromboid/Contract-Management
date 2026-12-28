@@ -9,6 +9,7 @@ import { DictSelect, DictTag } from '@/components/DictSelect';
 import { usePermission } from '@/hooks/usePermission';
 import { useContainerWidth } from '@/hooks/useContainerWidth';
 import { DateField, TextArea } from '@/components/controls';
+import { safeHref } from '@/utils/sanitizeHtml';
 
 /**
  * 合同详情弹窗（只读 + 变更记录 + 新增补充协议向导）。
@@ -33,6 +34,7 @@ export function ContractDetailModal({ contractId, onClose, onChanged }: Contract
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const [supOpen, setSupOpen] = useState(false);
+  const [supSaving, setSupSaving] = useState(false);
   const [supForm] = Form.useForm();
   /** 写入口门禁：只读用户与已归档合同不得发起「新增补充协议」（后端仍有 `contract:edit` 403 兜底） */
   const canEdit = usePermission('contract:edit');
@@ -82,6 +84,7 @@ export function ContractDetailModal({ contractId, onClose, onChanged }: Contract
   };
 
   const createSupplement = async () => {
+    if (supSaving) return;
     if (!detail) {
       message.warning('合同详情已关闭，请重新打开后再新增补充协议');
       return;
@@ -91,20 +94,25 @@ export function ContractDetailModal({ contractId, onClose, onChanged }: Contract
       return;
     }
     const v = await supForm.validateFields();
-    await contractApi.create({
-      ...v,
-      signDate: v.signDate ? v.signDate.format('YYYY-MM-DD') : null,
-      isSupplement: 'Y',
-      parentContractId: detail.id,
-      typeCode: detail.typeCode,
-      supplierId: detail.supplierId,
-    });
-    message.success('补充协议已创建');
-    setSupOpen(false);
-    supForm.resetFields();
-    const res: any = await contractApi.detail(detail.id);
-    setDetail(res);
-    onChanged?.();
+    setSupSaving(true);
+    try {
+      await contractApi.create({
+        ...v,
+        signDate: v.signDate ? v.signDate.format('YYYY-MM-DD') : null,
+        isSupplement: 'Y',
+        parentContractId: detail.id,
+        typeCode: detail.typeCode,
+        supplierId: detail.supplierId,
+      });
+      message.success('补充协议已创建');
+      setSupOpen(false);
+      supForm.resetFields();
+      const res: any = await contractApi.detail(detail.id);
+      setDetail(res);
+      onChanged?.();
+    } finally {
+      setSupSaving(false);
+    }
   };
 
   return (
@@ -184,6 +192,7 @@ export function ContractDetailModal({ contractId, onClose, onChanged }: Contract
         title="新增补充协议"
         open={supOpen}
         onOk={createSupplement}
+        confirmLoading={supSaving}
         onCancel={() => setSupOpen(false)}
         destroyOnHidden
       >
@@ -258,9 +267,14 @@ function ContractDetailInfo({ detail }: { detail: any }) {
         <Descriptions.Item label="备注" span={size.isNarrow ? 1 : 2}>{detail.remark || '-'}</Descriptions.Item>
         {detail.attachments?.length ? (
           <Descriptions.Item label="附件" span={size.isNarrow ? 1 : 2}>
-            {detail.attachments.map((a: any) => (
-              <Tag key={a.id}><a href={a.url} target="_blank" rel="noreferrer">{a.fileName}</a></Tag>
-            ))}
+            {detail.attachments.map((a: any) => {
+              const href = safeHref(a.url);
+              return (
+                <Tag key={a.id}>
+                  {href ? <a href={href} target="_blank" rel="noreferrer">{a.fileName}</a> : a.fileName}
+                </Tag>
+              );
+            })}
           </Descriptions.Item>
         ) : null}
       </Descriptions>

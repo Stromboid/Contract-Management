@@ -130,12 +130,12 @@ impl LocalStore {
         Ok(rows.iter().map(row_to_template_variable).collect())
     }
 
-    async fn insert_template_variables(
-        &self,
+    async fn insert_template_variables_conn(
+        conn: &mut sqlx::SqliteConnection,
         template_id: &str,
         variables: &[Value],
+        now: i64,
     ) -> DomainResult<()> {
-        let now = now_ms();
         for v in variables {
             let Some(var_key) = opt_str(v, &["varKey", "var_key"]) else {
                 continue;
@@ -151,7 +151,7 @@ impl LocalStore {
             .bind(opt_str(v, &["sourceType", "source_type"]).unwrap_or_else(|| "MANUAL".into()))
             .bind(opt_str(v, &["defaultValue", "default_value"]))
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(db_err)?;
         }
@@ -323,6 +323,7 @@ impl LocalStore {
         let now = now_ms();
         let pid = project_id.filter(|s| !s.is_empty()).map(str::to_string);
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO contract_templates (
                 id, name, category_code, tags, status, version, content, file_url, file_name,
@@ -342,13 +343,14 @@ impl LocalStore {
         .bind(user_id)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
         if let Some(vars) = input.get("variables").and_then(|v| v.as_array()) {
-            self.insert_template_variables(&id, vars).await?;
+            Self::insert_template_variables_conn(&mut *tx, &id, vars, now).await?;
         }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_contract_template(&id)
             .await?
@@ -422,6 +424,7 @@ impl LocalStore {
             existing.page_setup
         };
 
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO contract_templates (
                 id, name, category_code, tags, status, version, content, file_url, file_name,
@@ -443,19 +446,26 @@ impl LocalStore {
         .bind(user_id.or(existing.created_by.as_deref()))
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        if let Some(vars) = input.get("variables").and_then(|v| v.as_array()) {
-            self.insert_template_variables(&new_id, vars).await?;
+        let old_res = sqlx::query(
+            "UPDATE contract_templates SET status = 0, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
+        )
+        .bind(now)
+        .bind(&existing.id)
+        .bind(existing.version)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if old_res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("模板已被他人修改，请刷新后重试".into()));
         }
-        sqlx::query("UPDATE contract_templates SET status = 0, synced = 0, updated_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(&existing.id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        if let Some(vars) = input.get("variables").and_then(|v| v.as_array()) {
+            Self::insert_template_variables_conn(&mut *tx, &new_id, vars, now).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_contract_template(&new_id)
             .await?
@@ -496,13 +506,19 @@ impl LocalStore {
             .ok_or_else(|| DomainError::NotFound("模板不存在".into()))?;
         let next = if tpl.status == 1 { 0_i64 } else { 1_i64 };
         let now = now_ms();
-        sqlx::query("UPDATE contract_templates SET status = ?, synced = 0, updated_at = ? WHERE id = ?")
-            .bind(next)
-            .bind(now)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let res = sqlx::query(
+            "UPDATE contract_templates SET status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
+        )
+        .bind(next)
+        .bind(now)
+        .bind(id)
+        .bind(tpl.version)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("模板已被他人修改，请刷新后重试".into()));
+        }
         self.get_contract_template(id)
             .await?
             .ok_or_else(|| DomainError::Internal("切换状态后读取失败".into()))
@@ -534,6 +550,7 @@ impl LocalStore {
 
         let new_id = Uuid::new_v4().simple().to_string();
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO contract_templates (
                 id, name, category_code, tags, status, version, content, file_url, file_name,
@@ -554,13 +571,13 @@ impl LocalStore {
         .bind(user_id.or(current.created_by.as_deref()))
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
         for v in &target.variables {
             let vid = Uuid::new_v4().simple().to_string();
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO template_variables (id, template_id, var_key, var_label, source_type, default_value, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&vid)
@@ -570,15 +587,23 @@ impl LocalStore {
             .bind(&v.source_type)
             .bind(&v.default_value)
             .bind(now)
-            .execute(&self.pool)
-            .await;
-        }
-        sqlx::query("UPDATE contract_templates SET status = 0, synced = 0, updated_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(&current.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        }
+        let old_res = sqlx::query(
+            "UPDATE contract_templates SET status = 0, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
+        )
+        .bind(now)
+        .bind(&current.id)
+        .bind(current.version)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if old_res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("模板已被他人修改，请刷新后重试".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_contract_template(&new_id)
             .await?
@@ -608,6 +633,7 @@ impl LocalStore {
 
         let new_id = Uuid::new_v4().simple().to_string();
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO contract_templates (
                 id, name, category_code, tags, status, version, content, file_url, file_name,
@@ -629,13 +655,13 @@ impl LocalStore {
         .bind(user_id.or(existing.created_by.as_deref()))
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
         for v in &existing.variables {
             let vid = Uuid::new_v4().simple().to_string();
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO template_variables (id, template_id, var_key, var_label, source_type, default_value, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&vid)
@@ -645,15 +671,23 @@ impl LocalStore {
             .bind(&v.source_type)
             .bind(&v.default_value)
             .bind(now)
-            .execute(&self.pool)
-            .await;
-        }
-        sqlx::query("UPDATE contract_templates SET status = 0, synced = 0, updated_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(&existing.id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        }
+        let old_res = sqlx::query(
+            "UPDATE contract_templates SET status = 0, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
+        )
+        .bind(now)
+        .bind(&existing.id)
+        .bind(existing.version)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if old_res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("模板已被他人修改，请刷新后重试".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_contract_template(&new_id)
             .await?
@@ -762,11 +796,12 @@ impl LocalStore {
             .await
             .map_err(db_err)?
             .ok_or_else(|| DomainError::NotFound("条款不存在".into()))?;
+        let existing_ver: i64 = row.try_get("version").unwrap_or(0);
         let existing = row_to_clause(&row);
         let status = parse_status_int(input.get("status"), existing.status)?;
         let now = now_ms();
-        sqlx::query(
-            r#"UPDATE clauses SET title = ?, content = ?, category_code = ?, type = ?, sort_order = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?"#,
+        let res = sqlx::query(
+            r#"UPDATE clauses SET title = ?, content = ?, category_code = ?, type = ?, sort_order = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0"#,
         )
         .bind(opt_str(input, &["title"]).unwrap_or(existing.title))
         .bind(opt_str(input, &["content"]).unwrap_or(existing.content))
@@ -776,9 +811,13 @@ impl LocalStore {
         .bind(status)
         .bind(now)
         .bind(id)
+        .bind(existing_ver)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("条款已被他人修改或删除，请刷新后重试".into()));
+        }
         let updated = sqlx::query("SELECT * FROM clauses WHERE id = ?")
             .bind(id)
             .fetch_one(&self.pool)
@@ -796,12 +835,15 @@ impl LocalStore {
             .ok_or_else(|| DomainError::NotFound("条款不存在".into()))?;
         let item = row_to_clause(&row);
         let now = now_ms();
-        sqlx::query("UPDATE clauses SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?")
+        let res = sqlx::query("UPDATE clauses SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0")
             .bind(now)
             .bind(id)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("条款不存在".into()));
+        }
         Ok(item)
     }
 

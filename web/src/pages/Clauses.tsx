@@ -98,18 +98,21 @@ export function Clauses() {
   const [loading, setLoading] = useState(true);
   const [filterType, setFilterType] = useState<string | undefined>();
   const [modal, setModal] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<any>(null);
   const [form] = Form.useForm();
 
+  const [loadSeq] = useState(() => ({ current: 0 }));
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res: any = await templateApi.clauses(filterType ? { type: filterType } : undefined);
-      setClauses(res?.list || res || []);
+      if (seq === loadSeq.current) setClauses(res?.list || res || []);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [filterType]);
+  }, [filterType, loadSeq]);
 
   useEffect(() => {
     load();
@@ -123,13 +126,19 @@ export function Clauses() {
   };
 
   const submit = async () => {
+    if (saving) return;
     const values = await form.validateFields();
-    if (editing) await templateApi.updateClause(editing.id, values);
-    else await templateApi.createClause(values);
-    message.success('保存成功');
-    setModal(false);
-    setEditing(null);
-    load();
+    setSaving(true);
+    try {
+      if (editing) await templateApi.updateClause(editing.id, values);
+      else await templateApi.createClause(values);
+      message.success('保存成功');
+      setModal(false);
+      setEditing(null);
+      load();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const remove = async (id: string) => {
@@ -201,6 +210,7 @@ export function Clauses() {
         title={editing ? '编辑条款' : '新增条款'}
         open={modal}
         onOk={submit}
+        confirmLoading={saving}
         onCancel={() => setModal(false)}
         width={640}
         destroyOnHidden

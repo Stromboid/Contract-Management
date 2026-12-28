@@ -69,9 +69,10 @@ async fn get_permissions(
     } else {
         sqlx::query(
             r#"SELECT DISTINCT p.code FROM "UserRole" ur
-               JOIN "RolePermission" rp ON rp."roleId" = ur."roleId"
+               JOIN "Role" r ON r."id" = ur."roleId"
+               JOIN "RolePermission" rp ON rp."roleId" = r."id"
                JOIN "Permission" p ON p.id = rp."permissionId"
-               WHERE ur."userId" = $1"#,
+               WHERE ur."userId" = $1 AND r."status" = 1"#,
         )
         .bind(user_id)
         .fetch_all(pool)
@@ -129,12 +130,12 @@ const PROJECT_SELECT: &str = r#"SELECT id, code, name, "nameAbbr", "codeAbbr", "
     "industryType", "provinceCity", "siteLocation", "projectAddress", "materialOrigin", status, description,
     "settlementStartDate", "startDate", "endDate", "managerId", "createdAt", version, "updatedAt" FROM "Project""#;
 
-async fn load_user_projects(pool: &sqlx::postgres::PgPool, user_id: &str, is_super: bool) -> Vec<Value> {
+async fn load_user_projects(pool: &sqlx::postgres::PgPool, user_id: &str, is_super: bool, rid: Option<String>) -> Result<Vec<Value>, ApiError> {
     let rows = if is_super {
         sqlx::query(r#"SELECT p.*, p."selfContractAmount"::float8 AS "selfContractAmountFloat", 'ADMIN'::text AS "roleCode" FROM "Project" p ORDER BY p."createdAt" ASC"#)
             .fetch_all(pool)
             .await
-            .unwrap_or_default()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询项目列表失败: {}", e), rid.clone()))?
     } else {
         sqlx::query(
             r#"SELECT p.*, p."selfContractAmount"::float8 AS "selfContractAmountFloat", pm."roleCode" AS "roleCode" FROM "ProjectMember" pm
@@ -144,15 +145,15 @@ async fn load_user_projects(pool: &sqlx::postgres::PgPool, user_id: &str, is_sup
         .bind(user_id)
         .fetch_all(pool)
         .await
-        .unwrap_or_default()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询用户项目失败: {}", e), rid.clone()))?
     };
-    rows.iter()
+    Ok(rows.iter()
         .map(|r| {
             let mut v = row_to_project_full(r);
             v["roleCode"] = json!(r.try_get::<Option<String>, _>("roleCode").unwrap_or(Some("MEMBER".into())));
             v
         })
-        .collect()
+        .collect())
 }
 
 /// 登录防爆破（内存滑动窗口：同一 username+IP 15 分钟内失败 5 次锁定 15 分钟）。
@@ -161,39 +162,87 @@ fn login_attempts() -> &'static std::sync::Mutex<std::collections::HashMap<Strin
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+fn trust_proxy_headers() -> bool {
+    matches!(
+        std::env::var("CMS_TRUST_PROXY").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
+}
+
 fn client_ip_of(headers: &HeaderMap) -> String {
+    if !trust_proxy_headers() {
+        return "local".into();
+    }
     headers
-        .get("x-forwarded-for")
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').rev().map(str::trim).find(|x| !x.is_empty()))
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "local".into())
 }
 
-fn check_login_throttle(key: &str) -> bool {
+fn check_login_throttle(key: &str, ip_key: &str) -> bool {
     let now = Utc::now().timestamp();
     let window = 15 * 60;
-    let mut guard = match login_attempts().lock() {
-        Ok(g) => g,
-        Err(_) => return true,
+    let mut guard = login_attempts().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 10_000 {
+        guard.retain(|_, ts| {
+            ts.retain(|t| now - *t < window);
+            !ts.is_empty()
+        });
+    }
+    let user_ip_ok = {
+        let entry = guard.entry(key.to_owned()).or_default();
+        entry.retain(|t| now - *t < window);
+        entry.len() < 5
     };
-    let entry = guard.entry(key.to_owned()).or_default();
-    entry.retain(|t| now - *t < window);
-    entry.len() < 5
+    let ip_ok = if ip_key == "ip:local" {
+        true
+    } else {
+        let entry = guard.entry(ip_key.to_owned()).or_default();
+        entry.retain(|t| now - *t < window);
+        entry.len() < 30
+    };
+    user_ip_ok && ip_ok
 }
 
-fn record_login_fail(key: &str) {
+fn record_login_fail(key: &str, user_key: &str) {
     let now = Utc::now().timestamp();
-    if let Ok(mut g) = login_attempts().lock() {
-        g.entry(key.to_owned()).or_default().push(now);
+    let window = 15 * 60;
+    let mut g = login_attempts().lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 20_000 {
+        g.retain(|_, ts| {
+            ts.retain(|t| now - *t < window);
+            !ts.is_empty()
+        });
+        if g.len() > 20_000 {
+            let mut by_age: Vec<(String, i64)> = g
+                .iter()
+                .map(|(k, ts)| (k.clone(), ts.iter().copied().max().unwrap_or(0)))
+                .collect();
+            by_age.sort_by_key(|(_, t)| *t);
+            let drop_count = g.len() - 15_000;
+            for (k, _) in by_age.into_iter().take(drop_count) {
+                g.remove(&k);
+            }
+        }
     }
+    g.entry(key.to_owned()).or_default().push(now);
+    g.entry(user_key.to_owned()).or_default().push(now);
 }
 
-fn clear_login_fail(key: &str) {
-    if let Ok(mut g) = login_attempts().lock() {
-        g.remove(key);
-    }
+fn clear_login_fail(key: &str, user_key: &str) {
+    let mut g = login_attempts().lock().unwrap_or_else(|e| e.into_inner());
+    g.remove(key);
+    g.remove(user_key);
 }
 
 async fn write_login_log(pool: &sqlx::postgres::PgPool, user_id: Option<&str>, username: &str, ip: &str, result: &str) {
@@ -220,8 +269,9 @@ pub async fn login(
         return Err(api_err(StatusCode::BAD_REQUEST, 1001, "密码不能为空", rid));
     }
     let ip = client_ip_of(&headers);
+    let user_throttle_key = format!("ip:{}", ip);
     let throttle_key = format!("{}|{}", username.to_lowercase(), ip);
-    if !check_login_throttle(&throttle_key) {
+    if !check_login_throttle(&throttle_key, &user_throttle_key) {
         if let Ok(pool) = require_pool(&state, rid.clone()) {
             write_login_log(pool, None, &username, &ip, "THROTTLED").await;
         }
@@ -236,13 +286,13 @@ pub async fn login(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询用户失败: {}", e), rid.clone()))?;
 
     let Some(row) = row else {
-        record_login_fail(&throttle_key);
+        record_login_fail(&throttle_key, &user_throttle_key);
         write_login_log(pool, None, &username, &ip, "FAIL").await;
         return Err(api_err(StatusCode::UNAUTHORIZED, 1401, "用户名或密码错误", rid));
     };
     let hash: String = row.get("password");
     if !bcrypt::verify(&password, &hash).unwrap_or(false) {
-        record_login_fail(&throttle_key);
+        record_login_fail(&throttle_key, &user_throttle_key);
         write_login_log(pool, row.try_get::<String, _>("id").ok().as_deref(), &username, &ip, "FAIL").await;
         return Err(api_err(StatusCode::UNAUTHORIZED, 1401, "用户名或密码错误", rid));
     }
@@ -251,7 +301,7 @@ pub async fn login(
         write_login_log(pool, row.try_get::<String, _>("id").ok().as_deref(), &username, &ip, "DISABLED").await;
         return Err(api_err(StatusCode::UNAUTHORIZED, 1401, "账号已停用", rid));
     }
-    clear_login_fail(&throttle_key);
+    clear_login_fail(&throttle_key, &user_throttle_key);
     let uid: String = row.get("id");
     write_login_log(pool, Some(&uid), &username, &ip, "SUCCESS").await;
     let uname: String = row.get("username");
@@ -260,10 +310,13 @@ pub async fn login(
     let tv: i32 = row.get("tokenVersion");
 
     let perms = get_permissions(pool, &uid, is_super, rid.clone()).await?;
-    let projects = load_user_projects(pool, &uid, is_super).await;
+    let projects = load_user_projects(pool, &uid, is_super, rid.clone()).await?;
     let now = Utc::now().naive_utc();
     let _ = sqlx::query(r#"UPDATE "User" SET "lastLoginAt" = $1 WHERE id = $2"#).bind(now).bind(&uid).execute(pool).await;
 
+    let Some(jwt_secret) = state.jwt_secret.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, "JWT_SECRET 未配置", rid));
+    };
     let token = crate::auth::sign_jwt_hs256(
         &crate::auth::JwtClaims {
             sub: uid.clone(),
@@ -271,7 +324,7 @@ pub async fn login(
             tv: Some(tv as i64),
             exp: Some(Utc::now().timestamp() + 7 * 24 * 3600),
         },
-        state.jwt_secret.as_deref().unwrap_or(""),
+        jwt_secret,
     );
 
     let payload = json!({
@@ -333,7 +386,7 @@ pub async fn profile(
     .bind(&user.user_id)
     .fetch_all(pool)
     .await
-    .unwrap_or_default()
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询用户角色失败: {}", e), rid.clone()))?
     .into_iter()
     .map(|r| json!({
         "id": r.try_get::<String, _>("id").unwrap_or_default(),
@@ -345,12 +398,13 @@ pub async fn profile(
     .collect::<Vec<_>>();
 
     let perms = get_permissions(pool, &user.user_id, user.is_super_admin, rid.clone()).await?;
-    let projects = load_user_projects(pool, &user.user_id, user.is_super_admin).await;
+    let projects = load_user_projects(pool, &user.user_id, user.is_super_admin, rid.clone()).await?;
     let param_rows = sqlx::query(r#"SELECT key, value FROM "SysParam""#).fetch_all(pool).await.unwrap_or_default();
     let mut params = Map::new();
     for pr in param_rows {
         let k: String = pr.try_get("key").unwrap_or_default();
-        if k == "ai.apiKey" {
+        let lower = k.to_ascii_lowercase();
+        if lower == "ai.apikey" || lower.contains("secret") || lower.contains("password") || lower.contains("apikey") {
             continue;
         }
         if let Ok(Some(v)) = pr.try_get::<Option<String>, _>("value") {
@@ -455,12 +509,14 @@ pub async fn list_projects_cloud(
             qb.push_bind(st.clone());
         }
     }
-    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询项目总数失败: {}", e), rid.clone()))?;
     lq.push(r#" ORDER BY "createdAt" DESC, id DESC LIMIT "#);
     lq.push_bind(page_size);
     lq.push(" OFFSET ");
     lq.push_bind(skip);
-    let rows = lq.build().fetch_all(pool).await.unwrap_or_default();
+    let rows = lq.build().fetch_all(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询项目列表失败: {}", e), rid.clone()))?;
     let mut list: Vec<Value> = rows.iter().map(row_to_project_full).collect();
     if !list.is_empty() {
         let ids: Vec<String> = list.iter().filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
@@ -473,7 +529,7 @@ pub async fn list_projects_cloud(
         .bind(&ids[..])
         .fetch_all(pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询项目成员失败: {}", e), rid.clone()))?;
         for p in &mut list {
             let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let members: Vec<Value> = mrows.iter().filter(|m| m.try_get::<String, _>("projectId").unwrap_or_default() == pid).map(|m| json!({
@@ -506,6 +562,9 @@ pub async fn get_project_cloud(
 ) -> Result<Response, ApiError> {
     let rid = request_id_from_headers(&headers);
     let user = authenticate(state.pool.as_ref(), state.jwt_secret.as_deref(), &headers, &Method::GET).await?;
+    if !user.has_permission("project:view") {
+        return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:view", rid));
+    }
     let pool = require_pool(&state, rid.clone())?;
     let row = sqlx::query(r#"SELECT *, "selfContractAmount"::float8 AS "selfContractAmountFloat" FROM "Project" WHERE id = $1"#)
         .bind(&id)
@@ -519,7 +578,7 @@ pub async fn get_project_cloud(
             .bind(&user.user_id)
             .fetch_one(pool)
             .await
-            .unwrap_or(false);
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("校验项目成员失败: {}", e), rid.clone()))?;
         if !is_member {
             return Err(api_err(StatusCode::FORBIDDEN, 1411, "无权访问该项目", rid));
         }
@@ -534,7 +593,7 @@ pub async fn get_project_cloud(
     .bind(&id)
     .fetch_all(pool)
     .await
-    .unwrap_or_default();
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询项目成员失败: {}", e), rid.clone()))?;
     let members: Vec<Value> = mrows.iter().map(|m| json!({
         "id": m.get::<String, _>("id"),
         "projectId": m.get::<String, _>("projectId"),
@@ -574,14 +633,26 @@ pub async fn create_project_cloud(
         .bind(&code)
         .fetch_one(pool)
         .await
-        .unwrap_or(false);
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("校验项目编码失败: {}", e), rid.clone()))?;
     if dup {
         return Err(api_err(StatusCode::BAD_REQUEST, 1001, "项目编码已存在", rid));
     }
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().naive_utc();
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).map(|x| x.to_string());
-    let amount = body.get("selfContractAmount").and_then(|v| v.as_f64());
+    let amount: Option<f64> = match body.get("selfContractAmount") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) => None,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, 1001, "字段 selfContractAmount 需为有效数值", rid.clone()))?;
+            Some(f)
+        }
+    };
+    let mut tx = pool.begin().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("开启事务失败: {}", e), rid.clone()))?;
     sqlx::query(
         r#"INSERT INTO "Project" (id, code, name, "nameAbbr", "codeAbbr", description, "selfContractAmount", status, "createdAt", "updatedAt")
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)"#,
@@ -595,10 +666,22 @@ pub async fn create_project_cloud(
     .bind(amount)
     .bind(s("status"))
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("创建项目失败: {}", e), rid.clone()))?;
-    let _ = user;
+    sqlx::query(
+        r#"INSERT INTO "ProjectMember" (id, "projectId", "userId", "roleCode", "createdAt")
+           SELECT $1, $2, $3, 'OWNER', $4
+           WHERE NOT EXISTS (SELECT 1 FROM "ProjectMember" WHERE "projectId"=$2 AND "userId"=$3)"#,
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&id)
+    .bind(&user.user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("写入项目成员失败: {}", e), rid.clone()))?;
+    tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交项目创建失败: {}", e), rid.clone()))?;
 
     let row = sqlx::query(&format!("{} WHERE id = $1", PROJECT_SELECT))
         .bind(&id)

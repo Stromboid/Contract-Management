@@ -128,7 +128,7 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> 
     loop {
         if bytes.get(pos..pos + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
             let comment_len = get_u16(bytes, pos + 20)? as usize;
-            if pos + 22 + comment_len <= bytes.len() {
+            if pos + 22 + comment_len == bytes.len() {
                 eocd_pos = Some(pos);
                 break;
             }
@@ -149,6 +149,15 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> 
         return Err("ZIP 中央目录越界".into());
     }
 
+    const MAX_ZIP_ENTRIES: usize = 2048;
+    const MAX_ZIP_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_ZIP_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+    if total_entries > MAX_ZIP_ENTRIES {
+        return Err(format!("ZIP 条目数过多 ({} > {})", total_entries, MAX_ZIP_ENTRIES));
+    }
+
+    let mut total_uncompressed: usize = 0;
     let mut out = Vec::with_capacity(total_entries);
     let mut cur = cd_offset;
     for _ in 0..total_entries {
@@ -185,17 +194,29 @@ pub fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> 
             .ok_or_else(|| format!("ZIP 数据区越界: {}", name))?;
 
         let decoded = match method {
-            0 => raw.to_vec(),
+            0 => {
+                if raw.len() > MAX_ZIP_ENTRY_BYTES {
+                    return Err(format!("ZIP 条目 {} 超过单文件解压上限", name));
+                }
+                raw.to_vec()
+            }
             8 => {
-                let mut decoder = DeflateDecoder::new(raw);
+                let mut decoder = DeflateDecoder::new(raw).take((MAX_ZIP_ENTRY_BYTES + 1) as u64);
                 let mut buf = Vec::new();
                 decoder
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("Deflate 解压 {} 失败: {}", name, e))?;
+                if buf.len() > MAX_ZIP_ENTRY_BYTES {
+                    return Err(format!("ZIP 条目 {} 超过单文件解压上限 ({} bytes)", name, MAX_ZIP_ENTRY_BYTES));
+                }
                 buf
             }
             other => return Err(format!("不支持的 ZIP 压缩方式 {}: {}", other, name)),
         };
+        total_uncompressed = total_uncompressed
+            .checked_add(decoded.len())
+            .filter(|&sum| sum <= MAX_ZIP_TOTAL_BYTES)
+            .ok_or_else(|| format!("ZIP 总解压体积超过上限 ({} bytes)", MAX_ZIP_TOTAL_BYTES))?;
         out.push((name, decoded));
     }
 
@@ -268,6 +289,8 @@ fn col_letters(col_0based: usize) -> String {
     col_letter(col_0based + 1)
 }
 
+const MAX_XLSX_COLS: usize = 16_384;
+
 fn parse_col_ref(r: &str) -> Option<usize> {
     let mut idx = 0usize;
     let mut has = false;
@@ -275,7 +298,10 @@ fn parse_col_ref(r: &str) -> Option<usize> {
         if b.is_ascii_alphabetic() {
             has = true;
             let v = (b.to_ascii_uppercase() - b'A') as usize + 1;
-            idx = idx * 26 + v;
+            idx = idx.checked_mul(26)?.checked_add(v)?;
+            if idx > MAX_XLSX_COLS {
+                return None;
+            }
         } else {
             break;
         }
@@ -299,10 +325,14 @@ pub fn parse_cell_ref(cell_ref: &str) -> Option<(usize, usize)> {
         if !b.is_ascii_uppercase() {
             return None;
         }
-        col = col * 26 + ((b - b'A') as usize + 1);
+        col = col.checked_mul(26)?.checked_add((b - b'A') as usize + 1)?;
+        if col > MAX_XLSX_COLS {
+            return None;
+        }
     }
+    const MAX_XLSX_ROWS: usize = 1_048_576;
     let row = row_part.parse::<usize>().ok()?;
-    if row == 0 || col == 0 {
+    if row == 0 || row > MAX_XLSX_ROWS || col == 0 {
         return None;
     }
     Some((row, col))
@@ -519,7 +549,7 @@ fn build_worksheet_xml(headers: &[&str], rows: &[Vec<String>]) -> Vec<u8> {
             xml.push_str(&format!(
                 "<c r=\"{}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
                 cell_ref,
-                xml_escape(val)
+                xml_escape(&sanitize_spreadsheet_cell_text(val))
             ));
         }
         xml.push_str("</row>");
@@ -689,8 +719,20 @@ fn parse_workbook_sheets(wb_xml: &str, rels_xml: Option<&str>) -> Vec<(String, S
             let Some(end) = rels[abs..].find('>') else { break };
             let tag = &rels[abs..abs + end + 1];
             if let (Some(id), Some(target)) = (extract_attr(tag, "Id"), extract_attr(tag, "Target")) {
-                let norm = target.trim_start_matches('/');
-                let full = if norm.starts_with("xl/") {
+                let normalized = target.trim().replace('\\', "/");
+                let mut norm = normalized.as_str();
+                loop {
+                    if let Some(rest) = norm.strip_prefix('/') {
+                        norm = rest;
+                    } else if let Some(rest) = norm.strip_prefix("./") {
+                        norm = rest;
+                    } else if let Some(rest) = norm.strip_prefix("../") {
+                        norm = rest;
+                    } else {
+                        break;
+                    }
+                }
+                let full = if norm.to_ascii_lowercase().starts_with("xl/") {
                     norm.to_string()
                 } else {
                     format!("xl/{}", norm)
@@ -721,8 +763,8 @@ fn parse_workbook_sheets(wb_xml: &str, rels_xml: Option<&str>) -> Vec<(String, S
     out
 }
 
-fn parse_merged_slaves(sheet_xml: &str) -> HashSet<(usize, usize)> {
-    let mut slaves = HashSet::new();
+fn parse_merged_slave_ranges(sheet_xml: &str) -> Vec<(usize, usize, usize, usize)> {
+    let mut ranges = Vec::new();
     let mut pos = 0;
     while let Some(idx) = sheet_xml[pos..].find("<mergeCell ") {
         let abs = pos + idx;
@@ -731,23 +773,25 @@ fn parse_merged_slaves(sheet_xml: &str) -> HashSet<(usize, usize)> {
         if let Some(r) = extract_attr(tag, "ref") {
             if let Some((a, b)) = r.split_once(':') {
                 if let (Some((r1, c1)), Some((r2, c2))) = (parse_cell_ref(a), parse_cell_ref(b)) {
-                    for rr in r1..=r2 {
-                        for cc in c1..=c2 {
-                            if rr != r1 || cc != c1 {
-                                slaves.insert((rr, cc));
-                            }
-                        }
+                    if r2 >= r1 && c2 >= c1 {
+                        ranges.push((r1, c1, r2, c2));
                     }
                 }
             }
         }
         pos = abs + end + 1;
     }
-    slaves
+    ranges
+}
+
+fn is_merged_slave_pos(ranges: &[(usize, usize, usize, usize)], row: usize, col: usize) -> bool {
+    ranges
+        .iter()
+        .any(|&(r1, c1, r2, c2)| row >= r1 && row <= r2 && col >= c1 && col <= c2 && (row != r1 || col != c1))
 }
 
 fn parse_sheet_cells(sheet_name: &str, sheet_xml: &str, shared: &[String]) -> Vec<XlsxCell> {
-    let slaves = parse_merged_slaves(sheet_xml);
+    let merged_ranges = parse_merged_slave_ranges(sheet_xml);
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut current_row = 0usize;
@@ -789,7 +833,7 @@ fn parse_sheet_cells(sheet_name: &str, sheet_xml: &str, shared: &[String]) -> Ve
             let Some((row, col)) = parse_cell_ref(&cref) else { continue };
             let _ = current_row;
             let is_formula = inner.contains("<f") && !inner.contains("<v");
-            let is_merged_slave = slaves.contains(&(row, col));
+            let is_merged_slave = is_merged_slave_pos(&merged_ranges, row, col);
 
             let text = match cell_type.as_str() {
                 "s" => {
@@ -840,17 +884,20 @@ fn parse_sheet_cells(sheet_name: &str, sheet_xml: &str, shared: &[String]) -> Ve
 
 pub fn read_xlsx_workbook(bytes: &[u8]) -> Result<(Vec<String>, Vec<XlsxCell>), String> {
     let entries = read_zip_entries(bytes)?;
-    let map: HashMap<String, Vec<u8>> = entries.into_iter().collect();
-    let shared = map
-        .get("xl/sharedStrings.xml")
+    let map_ci: HashMap<String, Vec<u8>> = entries
+        .into_iter()
+        .map(|(p, b)| (p.to_ascii_lowercase(), b))
+        .collect();
+    let shared = map_ci
+        .get("xl/sharedstrings.xml")
         .map(|b| parse_shared_strings(&String::from_utf8_lossy(b)))
         .unwrap_or_default();
 
-    let wb_xml = map
+    let wb_xml = map_ci
         .get("xl/workbook.xml")
         .map(|b| String::from_utf8_lossy(b).to_string())
         .ok_or_else(|| "工作簿缺少 xl/workbook.xml".to_string())?;
-    let rels_xml = map
+    let rels_xml = map_ci
         .get("xl/_rels/workbook.xml.rels")
         .map(|b| String::from_utf8_lossy(b).to_string());
 
@@ -859,7 +906,7 @@ pub fn read_xlsx_workbook(bytes: &[u8]) -> Result<(Vec<String>, Vec<XlsxCell>), 
     let mut cells = Vec::new();
     for (name, path) in sheet_defs {
         sheet_names.push(name.clone());
-        if let Some(raw) = map.get(&path) {
+        if let Some(raw) = map_ci.get(&path.to_ascii_lowercase()) {
             let xml = String::from_utf8_lossy(raw);
             cells.extend(parse_sheet_cells(&name, &xml, &shared));
         }
@@ -899,10 +946,32 @@ fn parse_worksheet_rows(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
             }
             let Some(c_gt) = c_after.find('>') else { break };
             let attrs = &c_after[..c_gt];
-            let col_idx = extract_attr(attrs, "r")
-                .as_deref()
-                .and_then(parse_col_ref)
-                .unwrap_or(seq_col);
+            let col_idx = match extract_attr(attrs, "r") {
+                Some(r) => match parse_col_ref(&r) {
+                    Some(idx) => idx,
+                    None => {
+                        if attrs.ends_with('/') {
+                            c_rest = &c_after[c_gt + 1..];
+                        } else if let Some(c_end) = c_after[c_gt + 1..].find("</c>") {
+                            c_rest = &c_after[c_gt + 1 + c_end + 4..];
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
+                },
+                None => seq_col,
+            };
+            if col_idx >= MAX_XLSX_COLS {
+                if attrs.ends_with('/') {
+                    c_rest = &c_after[c_gt + 1..];
+                } else if let Some(c_end) = c_after[c_gt + 1..].find("</c>") {
+                    c_rest = &c_after[c_gt + 1 + c_end + 4..];
+                } else {
+                    break;
+                }
+                continue;
+            }
             seq_col = col_idx + 1;
             max_col = max_col.max(col_idx);
 
@@ -1040,7 +1109,7 @@ fn patch_sheet_xml(
     cell_updates: &HashMap<(usize, usize), XlsxValue>,
 ) -> Result<(String, Vec<(usize, usize)>), String> {
     let mut skipped_slaves_or_formulas = Vec::new();
-    let slaves = parse_merged_slaves(xml);
+    let merged_ranges = parse_merged_slave_ranges(xml);
 
     // Parse existing cells by (row, col) -> raw XML or skip if formula/slave
     let mut existing_rows: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
@@ -1062,7 +1131,7 @@ fn patch_sheet_xml(
         if let Some(cref) = extract_attr(open_tag, "r") {
             if let Some((r, c)) = parse_cell_ref(&cref) {
                 if cell_updates.contains_key(&(r, c)) {
-                    if slaves.contains(&(r, c)) || full_elem.contains("<f") {
+                    if is_merged_slave_pos(&merged_ranges, r, c) || full_elem.contains("<f") {
                         skipped_slaves_or_formulas.push((r, c));
                         existing_rows.entry(r).or_default().push((c, full_elem.to_string()));
                     }
@@ -1078,7 +1147,7 @@ fn patch_sheet_xml(
         if skipped_slaves_or_formulas.contains(&(r, c)) {
             continue;
         }
-        if slaves.contains(&(r, c)) {
+        if is_merged_slave_pos(&merged_ranges, r, c) {
             skipped_slaves_or_formulas.push((r, c));
             continue;
         }
@@ -1139,16 +1208,22 @@ pub fn fill_xlsx_cells(
     updates: &[(String, String, XlsxValue)],
 ) -> Result<(Vec<u8>, usize, Vec<String>), String> {
     let entries = read_zip_entries(bytes)?;
-    let map: HashMap<String, Vec<u8>> = entries.iter().cloned().collect();
-    let wb_xml = map
+    let map_ci: HashMap<String, Vec<u8>> = entries
+        .iter()
+        .map(|(p, b)| (p.to_ascii_lowercase(), b.clone()))
+        .collect();
+    let wb_xml = map_ci
         .get("xl/workbook.xml")
         .map(|b| String::from_utf8_lossy(b).to_string())
         .ok_or_else(|| "工作簿缺少 xl/workbook.xml".to_string())?;
-    let rels_xml = map
+    let rels_xml = map_ci
         .get("xl/_rels/workbook.xml.rels")
         .map(|b| String::from_utf8_lossy(b).to_string());
     let sheet_defs = parse_workbook_sheets(&wb_xml, rels_xml.as_deref());
-    let sheet_path_map: HashMap<String, String> = sheet_defs.into_iter().collect();
+    let sheet_path_map: HashMap<String, String> = sheet_defs
+        .into_iter()
+        .map(|(n, p)| (n, p.to_ascii_lowercase()))
+        .collect();
 
     let mut by_path: HashMap<String, HashMap<(usize, usize), XlsxValue>> = HashMap::new();
     let mut skipped = Vec::new();
@@ -1173,7 +1248,7 @@ pub fn fill_xlsx_cells(
     let mut out_entries = Vec::with_capacity(entries.len());
     let mut blocked_count = 0usize;
     for (path, data) in entries {
-        if let Some(cell_updates) = by_path.get(&path) {
+        if let Some(cell_updates) = by_path.get(&path.to_ascii_lowercase()) {
             let xml = String::from_utf8_lossy(&data);
             let (patched, blocked) = patch_sheet_xml(&xml, cell_updates)?;
             for (r, c) in &blocked {
@@ -1201,19 +1276,22 @@ pub fn fill_xlsx_table(
     rows: &[Vec<(usize, XlsxValue)>],
 ) -> Result<(Vec<u8>, usize, usize), String> {
     let entries = read_zip_entries(bytes)?;
-    let map: HashMap<String, Vec<u8>> = entries.iter().cloned().collect();
-    let wb_xml = map
+    let map_ci: HashMap<String, Vec<u8>> = entries
+        .iter()
+        .map(|(p, b)| (p.to_ascii_lowercase(), b.clone()))
+        .collect();
+    let wb_xml = map_ci
         .get("xl/workbook.xml")
         .map(|b| String::from_utf8_lossy(b).to_string())
         .ok_or_else(|| "工作簿缺少 xl/workbook.xml".to_string())?;
-    let rels_xml = map
+    let rels_xml = map_ci
         .get("xl/_rels/workbook.xml.rels")
         .map(|b| String::from_utf8_lossy(b).to_string());
     let sheet_defs = parse_workbook_sheets(&wb_xml, rels_xml.as_deref());
     let target_path = sheet_defs
         .into_iter()
         .find(|(n, _)| n == sheet_name)
-        .map(|(_, p)| p)
+        .map(|(_, p)| p.to_ascii_lowercase())
         .ok_or_else(|| format!("工作表不存在：{}", sheet_name))?;
 
     let mut updates: HashMap<(usize, usize), XlsxValue> = HashMap::new();
@@ -1227,7 +1305,7 @@ pub fn fill_xlsx_table(
     let mut out_entries = Vec::with_capacity(entries.len());
     let mut blocked_count = 0usize;
     for (path, data) in entries {
-        if path == target_path {
+        if path.to_ascii_lowercase() == target_path {
             let xml = String::from_utf8_lossy(&data);
             let (patched, blocked) = patch_sheet_xml(&xml, &updates)?;
             blocked_count = blocked.len();
@@ -1399,22 +1477,185 @@ pub fn write_simple_pdf(title: &str, lines: &[String]) -> Vec<u8> {
     pdf
 }
 
-/// 若模板本身是 `.docx`，对 `word/document.xml` 中的 `{占位符}` 做安全 XML 转义替换。
-pub fn render_docx_template_bytes(
+/// 合并同一 `<w:p>` 段落内跨 `<w:t>` 拆分的占位符（Word 常把 `{{合同名称}}` 拆成多个 run）。
+fn merge_split_docx_runs_in_paragraph(para_xml: &str) -> String {
+    if !para_xml.contains('<') || (!para_xml.contains('{') && !para_xml.contains('}')) {
+        return para_xml.to_string();
+    }
+    // 收集所有 `<w:t...>` 到 `</w:t>` 的文本内容切片位置
+    let mut spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(open_rel) = para_xml[pos..].find("<w:t") {
+        let open_idx = pos + open_rel;
+        let after_tag = &para_xml[open_idx + 4..];
+        let next_ch = after_tag.chars().next();
+        if !matches!(next_ch, Some('>') | Some(' ')) {
+            pos = open_idx + 4;
+            continue;
+        }
+        let Some(gt_rel) = para_xml[open_idx..].find('>') else {
+            break;
+        };
+        let content_start = open_idx + gt_rel + 1;
+        // 跳过自闭合 `<w:t/>`
+        if para_xml[open_idx..content_start].ends_with("/>") {
+            pos = content_start;
+            continue;
+        }
+        let Some(close_rel) = para_xml[content_start..].find("</w:t>") else {
+            break;
+        };
+        let content_end = content_start + close_rel;
+        spans.push((
+            content_start,
+            content_end,
+            para_xml[content_start..content_end].to_string(),
+        ));
+        pos = content_end + 6;
+    }
+    if spans.len() <= 1 {
+        return para_xml.to_string();
+    }
+    let full: String = spans.iter().map(|s| s.2.as_str()).collect();
+    if !full.contains("{{") && !full.contains('{') {
+        return para_xml.to_string();
+    }
+    // 将整个段落文本放回第一个 `<w:t>`，其余 `<w:t>` 置空（仅当存在跨 run 的 `{` 时）
+    let any_unclosed_in_single = spans.iter().any(|(_, _, t)| {
+        let opens = t.matches('{').count();
+        let closes = t.matches('}').count();
+        opens != closes
+    });
+    if !any_unclosed_in_single {
+        return para_xml.to_string();
+    }
+    let mut out = String::with_capacity(para_xml.len());
+    let mut cursor = 0usize;
+    for (idx, (s, e, _)) in spans.iter().enumerate() {
+        out.push_str(&para_xml[cursor..*s]);
+        if idx == 0 {
+            out.push_str(&full);
+        }
+        cursor = *e;
+    }
+    out.push_str(&para_xml[cursor..]);
+    out
+}
+
+fn merge_split_docx_runs(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut pos = 0usize;
+    while let Some(p_rel) = xml[pos..].find("<w:p") {
+        let p_start = pos + p_rel;
+        let next_ch = xml[p_start + 4..].chars().next();
+        if !matches!(next_ch, Some('>') | Some(' ')) {
+            out.push_str(&xml[pos..p_start + 4]);
+            pos = p_start + 4;
+            continue;
+        }
+        let Some(end_rel) = xml[p_start..].find("</w:p>") else {
+            break;
+        };
+        let p_end = p_start + end_rel + 6;
+        out.push_str(&xml[pos..p_start]);
+        out.push_str(&merge_split_docx_runs_in_paragraph(&xml[p_start..p_end]));
+        pos = p_end;
+    }
+    out.push_str(&xml[pos..]);
+    out
+}
+
+fn replace_docx_placeholders(
+    mut text: String,
+    replacements: &HashMap<String, String>,
+    strip_unmatched: bool,
+) -> String {
+    for (k, v) in replacements {
+        let single = format!("{{{}}}", k);
+        let double = format!("{{{{{}}}}}", k);
+        let spaced = format!("{{{{ {} }}}}", k);
+        let escaped = xml_escape(v);
+        text = text
+            .replace(&spaced, &escaped)
+            .replace(&double, &escaped)
+            .replace(&single, &escaped);
+    }
+    if strip_unmatched {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(open) = rest.find("{{") {
+            cleaned.push_str(&rest[..open]);
+            let after = &rest[open + 2..];
+            if let Some(close) = after.find("}}") {
+                let key = &after[..close];
+                if !key.contains('<') && !key.contains('>') && key.len() <= 64 {
+                    rest = &after[close + 2..];
+                    continue;
+                }
+            }
+            cleaned.push_str("{{");
+            rest = after;
+        }
+        cleaned.push_str(rest);
+        text = cleaned;
+    }
+    text
+}
+
+fn expand_docx_table_loops(
+    mut xml: String,
+    loops: &HashMap<String, Vec<HashMap<String, String>>>,
+) -> String {
+    for (array_key, items) in loops {
+        let open_tag = format!("{{{{#{}}}}}", array_key);
+        let close_tag = format!("{{{{/{}}}}}", array_key);
+        while let Some(open_pos) = xml.find(&open_tag) {
+            let Some(tr_start) = xml[..open_pos].rfind("<w:tr") else {
+                break;
+            };
+            let Some(close_rel) = xml[open_pos..].find(&close_tag) else {
+                break;
+            };
+            let close_pos = open_pos + close_rel;
+            let Some(tr_end_rel) = xml[close_pos..].find("</w:tr>") else {
+                break;
+            };
+            let tr_end = close_pos + tr_end_rel + 7;
+            let row_tpl = xml[tr_start..tr_end]
+                .replace(&open_tag, "")
+                .replace(&close_tag, "");
+            let mut expanded = String::new();
+            for item in items {
+                expanded.push_str(&replace_docx_placeholders(row_tpl.clone(), item, true));
+            }
+            xml.replace_range(tr_start..tr_end, &expanded);
+        }
+    }
+    xml
+}
+
+/// 若模板本身是 `.docx`，对 `word/document.xml` 等中的 `{占位符}` / `{{占位符}}` 及 `{#array}...{/array}` 做安全 XML 转义替换。
+pub fn render_docx_template_with_loops(
     template_bytes: &[u8],
     replacements: &HashMap<String, String>,
+    loops: &HashMap<String, Vec<HashMap<String, String>>>,
+    strip_unmatched: bool,
 ) -> Result<Vec<u8>, String> {
     let entries = read_zip_entries(template_bytes)?;
     let mut out = Vec::with_capacity(entries.len());
     for (path, data) in entries {
-        if path == "word/document.xml" || path.starts_with("word/header") || path.starts_with("word/footer") {
-            let mut text = String::from_utf8_lossy(&data).to_string();
-            for (k, v) in replacements {
-                let single = format!("{{{}}}", k);
-                let double = format!("{{{{{}}}}}", k);
-                let escaped = xml_escape(v);
-                text = text.replace(&double, &escaped).replace(&single, &escaped);
-            }
+        if path == "word/document.xml"
+            || path.starts_with("word/header")
+            || path.starts_with("word/footer")
+        {
+            let raw = String::from_utf8_lossy(&data).to_string();
+            let merged = merge_split_docx_runs(&raw);
+            let looped = if loops.is_empty() {
+                merged
+            } else {
+                expand_docx_table_loops(merged, loops)
+            };
+            let text = replace_docx_placeholders(looped, replacements, strip_unmatched);
             out.push(ZipEntryInput {
                 path,
                 data: text.into_bytes(),
@@ -1426,6 +1667,14 @@ pub fn render_docx_template_bytes(
     write_zip_bytes(&out)
 }
 
+/// 若模板本身是 `.docx`，对 `word/document.xml` 中的 `{占位符}` 做安全 XML 转义替换。
+pub fn render_docx_template_bytes(
+    template_bytes: &[u8],
+    replacements: &HashMap<String, String>,
+) -> Result<Vec<u8>, String> {
+    render_docx_template_with_loops(template_bytes, replacements, &HashMap::new(), false)
+}
+
 pub fn render_xlsx_template(
     template_bytes: &[u8],
     values: &HashMap<String, String>,
@@ -1433,7 +1682,7 @@ pub fn render_xlsx_template(
     let entries = read_zip_entries(template_bytes)?;
     if !entries
         .iter()
-        .any(|(p, _)| p.to_ascii_lowercase().starts_with("xl/worksheets/"))
+        .any(|(p, _)| p.eq_ignore_ascii_case("xl/workbook.xml") || p.to_ascii_lowercase().starts_with("xl/worksheets/"))
     {
         return Err("无效的 Excel 工作簿模板".to_string());
     }
@@ -1469,11 +1718,32 @@ pub fn render_xlsx_template(
         out
     };
 
+    let wb_xml = entries
+        .iter()
+        .find(|(p, _)| p.eq_ignore_ascii_case("xl/workbook.xml"))
+        .map(|(_, d)| String::from_utf8_lossy(d).into_owned());
+    let rels_xml = entries
+        .iter()
+        .find(|(p, _)| p.eq_ignore_ascii_case("xl/_rels/workbook.xml.rels"))
+        .map(|(_, d)| String::from_utf8_lossy(d).into_owned());
+    let resolved_sheets: std::collections::HashSet<String> = wb_xml
+        .as_deref()
+        .map(|wb| {
+            parse_workbook_sheets(wb, rels_xml.as_deref())
+                .into_iter()
+                .map(|(_, p)| p.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
     for (path, data) in entries {
         let lower = path.to_ascii_lowercase();
-        if lower == "xl/sharedstrings.xml"
-            || (lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml"))
-        {
+        let is_sheet = if !resolved_sheets.is_empty() {
+            resolved_sheets.contains(&lower)
+        } else {
+            lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml")
+        };
+        if lower == "xl/sharedstrings.xml" || is_sheet {
             let xml = String::from_utf8_lossy(&data);
             let replaced = replace_text(&xml, &mut pending);
             out_entries.push(ZipEntryInput {
@@ -1529,5 +1799,59 @@ mod tests {
         let pdf = write_simple_pdf("Title", &["Line 1".into()]);
         assert!(pdf.starts_with(b"%PDF-1.4"));
         assert!(pdf.ends_with(b"%%EOF\n"));
+    }
+
+    #[test]
+    fn render_xlsx_template_resolves_custom_sheet_via_workbook_rels() {
+        let tpl = write_zip_bytes(&[
+            ZipEntryInput {
+                path: "xl/workbook.xml".into(),
+                data: br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+            },
+            ZipEntryInput {
+                path: "xl/_rels/workbook.xml.rels".into(),
+                data: br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/custom_summary.xml"/></Relationships>"#.to_vec(),
+            },
+            ZipEntryInput {
+                path: "xl/worksheets/custom_summary.xml".into(),
+                data: br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>{{projectName}} - {{missingKey}}</t></is></c></row></sheetData></worksheet>"#.to_vec(),
+            },
+        ])
+        .unwrap();
+        let mut vals = HashMap::new();
+        vals.insert("projectName".into(), "示范项目".into());
+        let (out, pending) = render_xlsx_template(&tpl, &vals).unwrap();
+        assert_eq!(pending, vec!["missingKey".to_string()]);
+        let entries = read_zip_entries(&out).unwrap();
+        let sheet = entries
+            .iter()
+            .find(|(p, _)| p == "xl/worksheets/custom_summary.xml")
+            .map(|(_, d)| String::from_utf8_lossy(d).to_string())
+            .unwrap();
+        assert!(sheet.contains("示范项目 - {{missingKey}}"));
+    }
+
+    #[test]
+    fn parse_workbook_sheets_handles_parent_dir_and_mixed_case() {
+        let wb = r#"<workbook><sheets><sheet name="S1" r:id="rId1"/><sheet name="S2" r:id="rId2"/></sheets></workbook>"#;
+        let rels = r#"<Relationships><Relationship Id="rId1" Target="../xl/worksheets/sheet1.xml"/><Relationship Id="rId2" Target="./../XL/worksheets/sheet2.xml"/></Relationships>"#;
+        let sheets = parse_workbook_sheets(wb, Some(rels));
+        assert_eq!(sheets[0], ("S1".to_string(), "xl/worksheets/sheet1.xml".to_string()));
+        assert_eq!(sheets[1], ("S2".to_string(), "XL/worksheets/sheet2.xml".to_string()));
+    }
+
+    #[test]
+    fn parse_col_ref_and_worksheet_rows_reject_excessive_column_indices() {
+        assert_eq!(parse_col_ref("A1"), Some(0));
+        assert_eq!(parse_col_ref("XFD1"), Some(16_383));
+        assert_eq!(parse_col_ref("XFE1"), None);
+        assert_eq!(parse_col_ref("ZZZZZZ1"), None);
+        assert_eq!(parse_cell_ref("XFD1"), Some((1, 16_384)));
+        assert_eq!(parse_cell_ref("XFE1"), None);
+        assert_eq!(parse_cell_ref("ZZZZZZZZZZZZZZ1"), None);
+
+        let xml = r#"<worksheet><sheetData><row><c r="A1" t="inlineStr"><is><t>ok</t></is></c><c r="ZZZZZZ1" t="inlineStr"><is><t>oom</t></is></c></row></sheetData></worksheet>"#;
+        let rows = parse_worksheet_rows(xml, &[]);
+        assert_eq!(rows, vec![vec!["ok".to_string()]]);
     }
 }

@@ -81,7 +81,8 @@ async fn attach_user_roles(pool: &sqlx::PgPool, users: &mut [Value]) {
 async fn assert_no_super_role_grant(pool: &sqlx::PgPool, role_ids: &[String], rid: Option<String>) -> Result<(), ApiError> {
     if role_ids.is_empty() { return Ok(()); }
     let has_super: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "Role" WHERE id = ANY($1) AND code='SUPER_ADMIN')"#)
-        .bind(role_ids).fetch_one(pool).await.unwrap_or(false);
+        .bind(role_ids).fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("校验角色权限失败: {}", e), rid.clone()))?;
     if has_super {
         return Err(api_err(StatusCode::FORBIDDEN, 1403, "不允许通过接口授予超级管理员角色", rid));
     }
@@ -90,7 +91,8 @@ async fn assert_no_super_role_grant(pool: &sqlx::PgPool, role_ids: &[String], ri
 
 async fn assert_can_operate_user(pool: &sqlx::PgPool, operator: &AuthUser, target_id: &str, rid: Option<String>) -> Result<(), ApiError> {
     let target_super: Option<bool> = sqlx::query_scalar(r#"SELECT "isSuperAdmin" FROM "User" WHERE id=$1"#)
-        .bind(target_id).fetch_optional(pool).await.unwrap_or(None);
+        .bind(target_id).fetch_optional(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询目标用户失败: {}", e), rid.clone()))?;
     let Some(ts) = target_super else {
         return Err(api_err(StatusCode::NOT_FOUND, 1404, "用户不存在", rid));
     };
@@ -114,7 +116,13 @@ pub async fn list_users(
 
     let (page, page_size, skip) = paginate(&query);
     let kw = query.get("keyword").map(|s| s.trim()).filter(|s| !s.is_empty());
-    let st = query.get("status").and_then(|s| s.parse::<i32>().ok());
+    let st: Option<i32> = match query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => Some(
+            s.parse::<i32>()
+                .map_err(|_| api_err(StatusCode::BAD_REQUEST, 1001, "status 参数必须为整数", rid.clone()))?,
+        ),
+    };
     let where_sql = format!(
         " WHERE 1=1{} {}",
         if kw.is_some() { r#" AND (username ILIKE $1 OR "realName" ILIKE $1)"# } else { "" },
@@ -124,7 +132,8 @@ pub async fn list_users(
     let where_fixed = r#" WHERE 1=1 AND ($1::text IS NULL OR username ILIKE '%' || $1 || '%' OR "realName" ILIKE '%' || $1 || '%') AND ($2::int IS NULL OR status = $2)"#;
     let _ = where_sql;
     let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*)::bigint FROM \"User\"{}", where_fixed))
-        .bind(kw).bind(st).fetch_one(pool).await.unwrap_or(0);
+        .bind(kw).bind(st).fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询用户总数失败: {}", e), rid.clone()))?;
     let rows = sqlx::query(&format!(
         "SELECT * FROM \"User\"{} ORDER BY \"createdAt\" DESC, id DESC LIMIT $3 OFFSET $4",
         where_fixed
@@ -171,7 +180,8 @@ pub async fn create_user(
     .map_err(|_| api_err(StatusCode::BAD_REQUEST, 1001, "用户名已存在或数据不合法", rid.clone()))?;
     for r in &role_ids {
         sqlx::query(r#"INSERT INTO "UserRole" (id, "userId", "roleId") SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM "UserRole" WHERE "userId"=$2 AND "roleId"=$3)"#)
-            .bind(Uuid::new_v4().to_string()).bind(&id).bind(r).execute(&mut *tx).await.ok();
+            .bind(Uuid::new_v4().to_string()).bind(&id).bind(r).execute(&mut *tx).await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("分配角色失败: {}", e), rid.clone()))?;
     }
     tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交失败: {}", e), rid.clone()))?;
     write_operation_log(pool, Some(&user), "系统管理", "新增用户", "POST", "/api/system/users", Some(json!({"username": username})), None, rid.clone(), true, None).await;
@@ -191,6 +201,7 @@ pub async fn update_user(
     assert_can_operate_user(pool, &user, &id, rid.clone()).await?;
 
     let new_status = body.get("status").and_then(|v| v.as_i64()).map(|n| n as i32);
+    let mut tx = pool.begin().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("开启事务失败: {}", e), rid.clone()))?;
     let updated = sqlx::query(
         r#"UPDATE "User" SET
               username = COALESCE(NULLIF(TRIM($2), ''), username),
@@ -208,19 +219,27 @@ pub async fn update_user(
     .bind(body.get("phone").and_then(|v| v.as_str()))
     .bind(body.get("email").and_then(|v| v.as_str()))
     .bind(new_status)
-    .fetch_optional(pool).await
+    .fetch_optional(&mut *tx).await
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("更新用户失败: {}", e), rid.clone()))?
     .ok_or_else(|| api_err(StatusCode::NOT_FOUND, 1404, "用户不存在", rid.clone()))?;
 
     if let Some(arr) = body.get("roleIds").and_then(|v| v.as_array()) {
         let role_ids: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect();
         assert_no_super_role_grant(pool, &role_ids, rid.clone()).await?;
-        sqlx::query(r#"DELETE FROM "UserRole" WHERE "userId"=$1"#).bind(&id).execute(pool).await.ok();
+        sqlx::query(r#"DELETE FROM "UserRole" WHERE "userId"=$1"#)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("更新用户角色失败: {}", e), rid.clone()))?;
         for r in &role_ids {
             sqlx::query(r#"INSERT INTO "UserRole" (id, "userId", "roleId") SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM "UserRole" WHERE "userId"=$2 AND "roleId"=$3)"#)
-                .bind(Uuid::new_v4().to_string()).bind(&id).bind(r).execute(pool).await.ok();
+                .bind(Uuid::new_v4().to_string()).bind(&id).bind(r)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("分配角色失败: {}", e), rid.clone()))?;
         }
     }
+    tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交事务失败: {}", e), rid.clone()))?;
     write_operation_log(pool, Some(&user), "系统管理", "修改用户", "PUT", &format!("/api/system/users/{}", id), None, None, rid.clone(), true, None).await;
     Ok(ok(user_row_json(&updated), StatusCode::OK, rid))
 }
@@ -235,9 +254,12 @@ pub async fn delete_user(
     let user = authenticate(Some(pool), state.jwt_secret.as_deref(), &headers, &Method::DELETE).await?;
     require_perm(&user, &["system:user"], pool, "删除用户", rid.clone()).await?;
     assert_can_operate_user(pool, &user, &id, rid.clone()).await?;
-    sqlx::query(r#"DELETE FROM "UserRole" WHERE "userId"=$1"#).bind(&id).execute(pool).await.ok();
-    sqlx::query(r#"DELETE FROM "User" WHERE id=$1"#).bind(&id).execute(pool).await
+    let mut tx = pool.begin().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("开启事务失败: {}", e), rid.clone()))?;
+    sqlx::query(r#"DELETE FROM "UserRole" WHERE "userId"=$1"#).bind(&id).execute(&mut *tx).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("清理用户角色失败: {}", e), rid.clone()))?;
+    sqlx::query(r#"DELETE FROM "User" WHERE id=$1"#).bind(&id).execute(&mut *tx).await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("删除用户失败: {}", e), rid.clone()))?;
+    tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交删除事务失败: {}", e), rid.clone()))?;
     write_operation_log(pool, Some(&user), "系统管理", "删除用户", "DELETE", &format!("/api/system/users/{}", id), None, None, rid.clone(), true, None).await;
     Ok(ok(json!(true), StatusCode::OK, rid))
 }
@@ -325,15 +347,20 @@ pub async fn create_role(
     if code.is_empty() || name.is_empty() { return Err(api_err(StatusCode::BAD_REQUEST, 1001, "角色编码和名称不能为空", rid)); }
     if code == "SUPER_ADMIN" && !user.is_super_admin { return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权创建超级管理员角色", rid)); }
     let id = Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("开启事务失败: {}", e), rid.clone()))?;
     sqlx::query(r#"INSERT INTO "Role" (id, code, name, remark, status, "createdAt", "updatedAt") VALUES ($1,$2,$3,$4,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#)
         .bind(&id).bind(code).bind(name).bind(body.get("remark").and_then(|v| v.as_str()))
-        .execute(pool).await.map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("创建角色失败: {}", e), rid.clone()))?;
+        .execute(&mut *tx).await.map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("创建角色失败: {}", e), rid.clone()))?;
     if let Some(arr) = body.get("permissionIds").and_then(|v| v.as_array()) {
         for pid in arr.iter().filter_map(|x| x.as_str()) {
             sqlx::query(r#"INSERT INTO "RolePermission" (id, "roleId", "permissionId") SELECT $1,$2,$3 WHERE NOT EXISTS (SELECT 1 FROM "RolePermission" WHERE "roleId"=$2 AND "permissionId"=$3)"#)
-                .bind(Uuid::new_v4().to_string()).bind(&id).bind(pid).execute(pool).await.ok();
+                .bind(Uuid::new_v4().to_string()).bind(&id).bind(pid).execute(&mut *tx).await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("分配角色权限失败: {}", e), rid.clone()))?;
         }
     }
+    tx.commit().await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交事务失败: {}", e), rid.clone()))?;
     Ok(ok(json!({"id": id, "code": code, "name": name}), StatusCode::CREATED, rid))
 }
 
@@ -348,26 +375,32 @@ pub async fn update_role(
     let user = authenticate(Some(pool), state.jwt_secret.as_deref(), &headers, &Method::PUT).await?;
     require_perm(&user, &["system:role", "system:user"], pool, "修改角色", rid.clone()).await?;
     let is_super_role: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "Role" WHERE id=$1 AND code='SUPER_ADMIN')"#)
-        .bind(&id).fetch_one(pool).await.unwrap_or(false);
+        .bind(&id).fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询角色失败: {}", e), rid.clone()))?;
     if is_super_role && !user.is_super_admin {
         return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权修改超级管理员角色", rid));
     }
-    sqlx::query(
+    let mut tx = pool.begin().await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("开启事务失败: {}", e), rid.clone()))?;
+    let upd = sqlx::query(
         r#"UPDATE "Role" SET name=COALESCE($2, name), remark=COALESCE($3, remark), status=COALESCE($4, status), "updatedAt"=CURRENT_TIMESTAMP WHERE id=$1"#,
     )
     .bind(&id).bind(body.get("name").and_then(|v| v.as_str())).bind(body.get("remark").and_then(|v| v.as_str()))
-    .bind(body.get("status").and_then(|v| v.as_i64()).map(|n| n as i32)).execute(pool).await
+    .bind(body.get("status").and_then(|v| v.as_i64()).map(|n| n as i32)).execute(&mut *tx).await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("修改角色失败: {}", e), rid.clone()))?;
+    if upd.rows_affected() == 0 {
+        return Err(api_err(StatusCode::NOT_FOUND, 1404, "角色不存在", rid));
+    }
     if let Some(arr) = body.get("permissionIds").and_then(|v| v.as_array()) {
-        let mut tx = pool.begin().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("事务失败: {}", e), rid.clone()))?;
         sqlx::query(r#"DELETE FROM "RolePermission" WHERE "roleId"=$1"#).bind(&id).execute(&mut *tx).await
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("清空角色权限失败: {}", e), rid.clone()))?;
         for pid in arr.iter().filter_map(|x| x.as_str()) {
             sqlx::query(r#"INSERT INTO "RolePermission" (id, "roleId", "permissionId") SELECT $1,$2,$3 WHERE NOT EXISTS (SELECT 1 FROM "RolePermission" WHERE "roleId"=$2 AND "permissionId"=$3)"#)
-                .bind(Uuid::new_v4().to_string()).bind(&id).bind(pid).execute(&mut *tx).await.ok();
+                .bind(Uuid::new_v4().to_string()).bind(&id).bind(pid).execute(&mut *tx).await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("分配角色权限失败: {}", e), rid.clone()))?;
         }
-        tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交角色权限失败: {}", e), rid.clone()))?;
     }
+    tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交修改角色事务失败: {}", e), rid.clone()))?;
     Ok(ok(json!({"id": id}), StatusCode::OK, rid))
 }
 
@@ -381,14 +414,22 @@ pub async fn delete_role(
     let user = authenticate(Some(pool), state.jwt_secret.as_deref(), &headers, &Method::DELETE).await?;
     require_perm(&user, &["system:role", "system:user"], pool, "删除角色", rid.clone()).await?;
     let is_super_role: bool = sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "Role" WHERE id=$1 AND code='SUPER_ADMIN')"#)
-        .bind(&id).fetch_one(pool).await.unwrap_or(false);
+        .bind(&id).fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询角色失败: {}", e), rid.clone()))?;
     if is_super_role {
         return Err(api_err(StatusCode::BAD_REQUEST, 1001, "内置超级管理员角色不可删除", rid));
     }
-    sqlx::query(r#"DELETE FROM "RolePermission" WHERE "roleId"=$1"#).bind(&id).execute(pool).await.ok();
-    sqlx::query(r#"DELETE FROM "UserRole" WHERE "roleId"=$1"#).bind(&id).execute(pool).await.ok();
-    sqlx::query(r#"DELETE FROM "Role" WHERE id=$1"#).bind(&id).execute(pool).await
+    let mut tx = pool.begin().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("开启事务失败: {}", e), rid.clone()))?;
+    sqlx::query(r#"DELETE FROM "RolePermission" WHERE "roleId"=$1"#).bind(&id).execute(&mut *tx).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("清理角色权限失败: {}", e), rid.clone()))?;
+    sqlx::query(r#"DELETE FROM "UserRole" WHERE "roleId"=$1"#).bind(&id).execute(&mut *tx).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("清理用户角色失败: {}", e), rid.clone()))?;
+    let res = sqlx::query(r#"DELETE FROM "Role" WHERE id=$1"#).bind(&id).execute(&mut *tx).await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("删除角色失败: {}", e), rid.clone()))?;
+    if res.rows_affected() == 0 {
+        return Err(api_err(StatusCode::NOT_FOUND, 1404, "角色不存在", rid));
+    }
+    tx.commit().await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("提交删除事务失败: {}", e), rid.clone()))?;
     Ok(ok(json!(true), StatusCode::OK, rid))
 }
 
@@ -421,7 +462,14 @@ pub async fn list_params(
     let pool = require_pool(&state, rid.clone())?;
     let user = authenticate(Some(pool), state.jwt_secret.as_deref(), &headers, &Method::GET).await?;
     require_perm(&user, &["system:config"], pool, "查看系统参数", rid.clone()).await?;
-    let rows = sqlx::query(r#"SELECT id, key, value, remark, "updatedAt" FROM "SysParam" WHERE key <> 'ai.apiKey' ORDER BY key ASC"#)
+    let rows = sqlx::query(
+        r#"SELECT id, key, value, remark, "updatedAt" FROM "SysParam"
+           WHERE lower(key) NOT IN ('ai.apikey', 's3.secretkey', 's3_secret')
+             AND lower(key) NOT LIKE '%secret%'
+             AND lower(key) NOT LIKE '%password%'
+             AND lower(key) NOT LIKE '%apikey%'
+           ORDER BY key ASC"#,
+    )
         .fetch_all(pool).await.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询参数失败: {}", e), rid.clone()))?;
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
@@ -447,8 +495,15 @@ pub async fn save_params(
     };
     for item in arr {
         let Some(key) = item.get("key").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else { continue };
-        if key == "ai.apiKey" { continue; } // 敏感参数不允许批量覆盖
-        let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        let lower = key.to_ascii_lowercase();
+        if lower == "ai.apikey" || lower.contains("secret") || lower.contains("password") || lower.contains("apikey") {
+            continue;
+        } // 敏感参数不允许批量覆盖
+        let value = match item.get("value") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
         sqlx::query(
             r#"INSERT INTO "SysParam" (id, key, value, "createdAt", "updatedAt") VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = CURRENT_TIMESTAMP"#,
@@ -473,10 +528,12 @@ pub async fn list_operation_logs(
     let module = query.get("module").map(|s| s.trim()).filter(|s| !s.is_empty());
     let total: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*)::bigint FROM "OperationLog" WHERE ($1::text IS NULL OR username ILIKE '%'||$1||'%' OR action ILIKE '%'||$1||'%' OR url ILIKE '%'||$1||'%') AND ($2::text IS NULL OR module=$2)"#,
-    ).bind(kw).bind(module).fetch_one(pool).await.unwrap_or(0);
+    ).bind(kw).bind(module).fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询操作日志总数失败: {}", e), rid.clone()))?;
     let rows = sqlx::query(
         r#"SELECT * FROM "OperationLog" WHERE ($1::text IS NULL OR username ILIKE '%'||$1||'%' OR action ILIKE '%'||$1||'%' OR url ILIKE '%'||$1||'%') AND ($2::text IS NULL OR module=$2) ORDER BY "createdAt" DESC, id DESC LIMIT $3 OFFSET $4"#,
-    ).bind(kw).bind(module).bind(page_size).bind(skip).fetch_all(pool).await.unwrap_or_default();
+    ).bind(kw).bind(module).bind(page_size).bind(skip).fetch_all(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询操作日志失败: {}", e), rid.clone()))?;
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
         "userId": r.try_get::<Option<String>, _>("userId").ok().flatten(),
@@ -505,10 +562,12 @@ pub async fn list_login_logs(
     let (page, page_size, skip) = paginate(&query);
     let kw = query.get("keyword").map(|s| s.trim()).filter(|s| !s.is_empty());
     let total: i64 = sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "LoginLog" WHERE ($1::text IS NULL OR username ILIKE '%'||$1||'%')"#)
-        .bind(kw).fetch_one(pool).await.unwrap_or(0);
+        .bind(kw).fetch_one(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询登录日志总数失败: {}", e), rid.clone()))?;
     let rows = sqlx::query(
         r#"SELECT * FROM "LoginLog" WHERE ($1::text IS NULL OR username ILIKE '%'||$1||'%') ORDER BY "createdAt" DESC, id DESC LIMIT $2 OFFSET $3"#,
-    ).bind(kw).bind(page_size).bind(skip).fetch_all(pool).await.unwrap_or_default();
+    ).bind(kw).bind(page_size).bind(skip).fetch_all(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询登录日志失败: {}", e), rid.clone()))?;
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
         "userId": r.try_get::<Option<String>, _>("userId").ok().flatten(),
@@ -639,28 +698,23 @@ pub async fn dashboard_invoice_stats(
     let by_type_rows = sqlx::query(
         r#"SELECT COALESCE("typeCode", 'OTHER') AS tc, COUNT(*)::bigint AS cnt, COALESCE(SUM("amountWithTax"), 0)::float8 AS amt
            FROM "Invoice" WHERE "projectId"=$1 GROUP BY COALESCE("typeCode", 'OTHER')"#,
-    ).bind(&pid).fetch_all(pool).await;
+    ).bind(&pid).fetch_all(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询发票类型统计失败: {}", e), rid.clone()))?;
     let by_status_rows = sqlx::query(
         r#"SELECT COALESCE("statusCode", 'NORMAL') AS sc, COUNT(*)::bigint AS cnt
-           FROM "Invoice" WHERE "projectId"=$1 GROUP BY COALESCE("statusCode", 'NORMAL')"#, // 若 statusCode 列不存在则回退
-    ).bind(&pid).fetch_all(pool).await;
+           FROM "Invoice" WHERE "projectId"=$1 GROUP BY COALESCE("statusCode", 'NORMAL')"#,
+    ).bind(&pid).fetch_all(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询发票状态统计失败: {}", e), rid.clone()))?;
 
-    let mut by_type = Vec::new();
-    if let Ok(rows) = by_type_rows {
-        for r in &rows {
-            by_type.push(json!({
-                "typeCode": r.get::<String, _>("tc"),
-                "count": r.get::<i64, _>("cnt"),
-                "amount": round4(r.get::<f64, _>("amt")),
-            }));
-        }
-    }
-    let mut by_status = Vec::new();
-    if let Ok(rows) = by_status_rows {
-        for r in &rows {
-            by_status.push(json!({ "statusCode": r.get::<String, _>("sc"), "count": r.get::<i64, _>("cnt") }));
-        }
-    }
+    let by_type: Vec<Value> = by_type_rows.iter().map(|r| json!({
+        "typeCode": r.get::<String, _>("tc"),
+        "count": r.get::<i64, _>("cnt"),
+        "amount": round4(r.get::<f64, _>("amt")),
+    })).collect();
+    let by_status: Vec<Value> = by_status_rows.iter().map(|r| json!({
+        "statusCode": r.get::<String, _>("sc"),
+        "count": r.get::<i64, _>("cnt"),
+    })).collect();
     Ok(ok(json!({ "byType": by_type, "byStatus": by_status }), StatusCode::OK, rid))
 }
 
@@ -676,7 +730,8 @@ pub async fn dashboard_reminders(
     let rows = sqlx::query(
         r#"SELECT id, "invoiceNo", COALESCE(issuer, '') AS issuer, "amountWithTax"::text AS amt
            FROM "Invoice" WHERE "projectId"=$1 AND "reviewStatus" IS DISTINCT FROM 'APPROVED' ORDER BY "createdAt" DESC LIMIT 10"#,
-    ).bind(&pid).fetch_all(pool).await.unwrap_or_default();
+    ).bind(&pid).fetch_all(pool).await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询待办提醒失败: {}", e), rid.clone()))?;
     let pending: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
         "invoiceNo": r.try_get::<Option<String>, _>("invoiceNo").ok().flatten().unwrap_or_default(),
@@ -718,16 +773,46 @@ pub async fn add_project_member(
     let rid = request_id_from_headers(&headers);
     let pool = require_pool(&state, rid.clone())?;
     let user = authenticate(Some(pool), state.jwt_secret.as_deref(), &headers, &Method::POST).await?;
+    let uid = body.get("userId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if uid.is_empty() { return Err(api_err(StatusCode::BAD_REQUEST, 1001, "userId 不能为空", rid)); }
+    let role_code = body.get("roleCode").and_then(|v| v.as_str()).unwrap_or("MEMBER").trim();
+    if !matches!(role_code, "OWNER" | "ADMIN" | "MEMBER" | "VIEWER") {
+        return Err(api_err(StatusCode::BAD_REQUEST, 1001, "非法项目角色 roleCode", rid));
+    }
+
     if !user.is_super_admin {
-        // 仅项目创建者/项目管理员成员或超管可维护成员：校验 project:edit 权限 + 项目成员身份
         if !user.has_permission("project:edit") {
             return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:edit", rid));
         }
         assert_project_member(pool, &user, &id, rid.clone()).await?;
+        let actor_role: Option<String> = sqlx::query_scalar(
+            r#"SELECT "roleCode" FROM "ProjectMember" WHERE "projectId"=$1 AND "userId"=$2"#,
+        )
+        .bind(&id)
+        .bind(&user.user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询成员角色失败: {}", e), rid.clone()))?;
+        let actor_role = actor_role.unwrap_or_default();
+        if !matches!(actor_role.as_str(), "OWNER" | "ADMIN") {
+            return Err(api_err(StatusCode::FORBIDDEN, 1403, "仅项目管理员(OWNER/ADMIN)可维护项目成员", rid));
+        }
+        if role_code == "OWNER" && actor_role != "OWNER" {
+            return Err(api_err(StatusCode::FORBIDDEN, 1403, "仅项目 OWNER 可授予 OWNER 角色", rid));
+        }
+        let target_role: Option<String> = sqlx::query_scalar(
+            r#"SELECT "roleCode" FROM "ProjectMember" WHERE "projectId"=$1 AND "userId"=$2"#,
+        )
+        .bind(&id)
+        .bind(uid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询目标成员角色失败: {}", e), rid.clone()))?;
+        if target_role.as_deref() == Some("OWNER") && actor_role != "OWNER" {
+            return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权变更项目 OWNER 的角色", rid));
+        }
     }
-    let uid = body.get("userId").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if uid.is_empty() { return Err(api_err(StatusCode::BAD_REQUEST, 1001, "userId 不能为空", rid)); }
-    let role_code = body.get("roleCode").and_then(|v| v.as_str()).unwrap_or("MEMBER");
+
     sqlx::query(
         r#"INSERT INTO "ProjectMember" (id, "projectId", "userId", "roleCode", "createdAt") VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP) ON CONFLICT ("projectId", "userId") DO UPDATE SET "roleCode"=EXCLUDED."roleCode""#,
     ).bind(Uuid::new_v4().to_string()).bind(&id).bind(uid).bind(role_code).execute(pool).await
@@ -746,13 +831,67 @@ pub async fn remove_project_member(
     let rid = request_id_from_headers(&headers);
     let pool = require_pool(&state, rid.clone())?;
     let user = authenticate(Some(pool), state.jwt_secret.as_deref(), &headers, &Method::DELETE).await?;
-    if !user.has_permission("project:edit") {
-        return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:edit", rid));
+    let target_role: Option<String> = sqlx::query_scalar(
+        r#"SELECT "roleCode" FROM "ProjectMember" WHERE "projectId"=$1 AND "userId"=$2"#,
+    )
+    .bind(&id)
+    .bind(&user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询目标成员失败: {}", e), rid.clone()))?;
+    let Some(target_role) = target_role else {
+        return Err(api_err(StatusCode::NOT_FOUND, 1404, "项目成员不存在", rid));
+    };
+
+    if !user.is_super_admin {
+        if !user.has_permission("project:edit") {
+            return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权限：project:edit", rid));
+        }
+        assert_project_member(pool, &user, &id, rid.clone()).await?;
+        let actor_role: Option<String> = sqlx::query_scalar(
+            r#"SELECT "roleCode" FROM "ProjectMember" WHERE "projectId"=$1 AND "userId"=$2"#,
+        )
+        .bind(&id)
+        .bind(&user.user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询操作者角色失败: {}", e), rid.clone()))?;
+        let actor_role = actor_role.unwrap_or_default();
+        if !matches!(actor_role.as_str(), "OWNER" | "ADMIN") {
+            return Err(api_err(StatusCode::FORBIDDEN, 1403, "仅项目管理员(OWNER/ADMIN)可移除项目成员", rid));
+        }
+        if target_role == "OWNER" && actor_role != "OWNER" {
+            return Err(api_err(StatusCode::FORBIDDEN, 1403, "无权移除项目 OWNER", rid));
+        }
     }
-    assert_project_member(pool, &user, &id, rid.clone()).await?;
-    sqlx::query(r#"DELETE FROM "ProjectMember" WHERE "projectId"=$1 AND "userId"=$2"#)
+
+    let total_members: i64 = sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "ProjectMember" WHERE "projectId"=$1"#)
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("统计项目成员失败: {}", e), rid.clone()))?;
+    if total_members <= 1 {
+        return Err(api_err(StatusCode::BAD_REQUEST, 1001, "不可移除项目最后一名成员", rid));
+    }
+    if target_role == "OWNER" {
+        let owner_cnt: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*)::bigint FROM "ProjectMember" WHERE "projectId"=$1 AND "roleCode"='OWNER'"#,
+        )
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("统计项目 OWNER 失败: {}", e), rid.clone()))?;
+        if owner_cnt <= 1 {
+            return Err(api_err(StatusCode::BAD_REQUEST, 1001, "不可移除项目最后一名 OWNER", rid));
+        }
+    }
+
+    let res = sqlx::query(r#"DELETE FROM "ProjectMember" WHERE "projectId"=$1 AND "userId"=$2"#)
         .bind(&id).bind(&user_id).execute(pool).await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, 1001, format!("移除成员失败: {}", e), rid.clone()))?;
+    if res.rows_affected() == 0 {
+        return Err(api_err(StatusCode::NOT_FOUND, 1404, "项目成员不存在", rid));
+    }
     write_operation_log(pool, Some(&user), "Project", "移除项目成员", "DELETE", &format!("/api/projects/{}/members/{}", id, user_id), None, Some(&id), rid.clone(), true, None).await;
     Ok(ok(json!(true), StatusCode::OK, rid))
 }

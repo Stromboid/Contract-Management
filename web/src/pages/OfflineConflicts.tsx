@@ -78,17 +78,21 @@ export function OfflineConflicts() {
   const [resolving, setResolving] = useState(false);
   // P4 客户端时钟校准：进页面时用 GET /api/time 采一次偏移（只展示，判定在服务端）
   const [clockSample, setClockSample] = useState<ClockSample | null>(null);
+  const [loadSeq] = useState(() => ({ current: 0 }));
+  const [detailSeq] = useState(() => ({ current: 0 }));
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       const res = await offlineApi.listConflicts({ page, pageSize, status });
+      if (seq !== loadSeq.current) return;
       setRows(res?.list ?? []);
       setTotal(res?.total ?? 0);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [page, pageSize, status]);
+  }, [page, pageSize, status, loadSeq]);
 
   useEffect(() => {
     load();
@@ -99,14 +103,15 @@ export function OfflineConflicts() {
   }, []);
 
   const openDetail = async (id: string) => {
+    const seq = ++detailSeq.current;
     setDrawerOpen(true);
     setDetail(null);
     setDetailLoading(true);
     try {
       const res = await offlineApi.getConflict(id);
-      setDetail(res);
+      if (seq === detailSeq.current) setDetail(res);
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeq.current) setDetailLoading(false);
     }
   };
 

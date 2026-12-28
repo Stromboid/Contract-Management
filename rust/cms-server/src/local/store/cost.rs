@@ -254,7 +254,8 @@ impl LocalStore {
                     Some(p) => p,
                     None => continue,
                 },
-                None => String::new(),
+                // 无日期收领单不计入任何月度盘点/盈亏账期（与 TS labor-receiving.service.ts 一致）
+                None => continue,
             };
             let price_before_tax: Option<f64> = r.try_get("price_before_tax").ok().flatten();
 
@@ -275,7 +276,7 @@ impl LocalStore {
     ) -> HashMap<(String, String, String), f64> {
         let mut totals: HashMap<(String, String, String), (f64, f64)> = HashMap::new();
         for (p, bucket) in &agg.by_period {
-            if !p.is_empty() && p.as_str() > target_period {
+            if p.as_str() > target_period {
                 continue;
             }
             for (k, rec) in bucket {
@@ -300,11 +301,6 @@ impl LocalStore {
         let mut out = HashMap::new();
         if let Some(bucket) = agg.by_period.get(target_period) {
             for (k, rec) in bucket {
-                *out.entry(k.clone()).or_insert(0.0) += rec.received_qty;
-            }
-        }
-        if let Some(undated) = agg.by_period.get("") {
-            for (k, rec) in undated {
                 *out.entry(k.clone()).or_insert(0.0) += rec.received_qty;
             }
         }
@@ -640,11 +636,7 @@ impl LocalStore {
             let loss_rate = saved.and_then(|s| s.loss_rate);
 
             let net_qty = received_qty.and_then(|rec| calc_round(Some(rec - return_qty.unwrap_or(0.0)), 3));
-            let used_cum = if prev_cum == 0.0 && net_qty.is_none() {
-                None
-            } else {
-                calc_round(Some(prev_cum + net_qty.unwrap_or(0.0)), 3)
-            };
+            let used_cum = calc_round(Some(prev_cum + net_qty.unwrap_or(0.0)), 3);
             let actual_use = used_cum.and_then(|u| calc_round(Some(u - stock_take_qty.unwrap_or(0.0)), 3));
             let deduct_price = unit_price.map(|p| calc_round4(Some(p * 1.2)));
             let design_subtotal = design_qty_cum
@@ -742,8 +734,9 @@ impl LocalStore {
             existing.status.clone()
         };
 
-        sqlx::query(
-            "UPDATE labor_receiving_docs SET contract_name = ?, status = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let res = sqlx::query(
+            "UPDATE labor_receiving_docs SET contract_name = ?, status = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(&contract_name)
         .bind(&status)
@@ -751,9 +744,13 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .bind(existing.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("领用单据已被他人修改，请刷新后重试".into()));
+        }
 
         if let Some(details) = input.get("details").and_then(|v| v.as_array()) {
             for d in details {
@@ -796,11 +793,12 @@ impl LocalStore {
                 .bind(user_id)
                 .bind(now)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             }
         }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_receiving_doc_detail(project_id, id)
             .await?
@@ -808,30 +806,32 @@ impl LocalStore {
     }
 
     pub async fn delete_receiving_doc(&self, project_id: &str, id: &str) -> DomainResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let _ = sqlx::query(
             "SELECT id FROM labor_receiving_docs WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(id)
         .bind(project_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or_else(|| DomainError::NotFound("领用单据不存在".into()))?;
         sqlx::query("DELETE FROM labor_receiving_summaries WHERE doc_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let now = now_ms();
         sqlx::query(
-            "UPDATE labor_receiving_docs SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+            "UPDATE labor_receiving_docs SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
 
@@ -973,22 +973,21 @@ impl LocalStore {
         Ok(Some(val))
     }
 
-    async fn build_profit_loss_snapshot_rows(
+    async fn compute_profit_loss_snapshot_rows(
         &self,
-        profit_loss_id: &str,
         project_id: &str,
         period: &str,
         prev_manual: &HashMap<(String, String, String, String), (String, Option<f64>, String)>,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<Vec<Value>> {
         let subs = sqlx::query(
             "SELECT id, name FROM subcontractors WHERE (project_id = ? OR project_id IS NULL) AND deleted = 0 ORDER BY name ASC",
         )
         .bind(project_id)
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(db_err)?;
         let start_day = self.cost_project_start_day(project_id).await;
-        let now = now_ms();
+        let mut out = Vec::new();
         let mut sort_idx = 0_i64;
 
         for sub in subs {
@@ -1098,43 +1097,75 @@ impl LocalStore {
                         )
                     });
 
-                let did = Uuid::new_v4().simple().to_string();
-                sqlx::query(
-                    r#"INSERT INTO monthly_profit_loss_details (
-                        id, profit_loss_id, sort_order, subcontractor_id, labor_team_name, owner,
-                        material_name, spec, unit, unit_price, entry_qty, design_qty, loss_rate,
-                        theory_use_qty, actual_use_qty, stock_qty, save_over_qty, save_over_amount,
-                        save_rate, deduct_amount, remark, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
-                )
-                .bind(&did)
-                .bind(profit_loss_id)
-                .bind(sort_idx)
-                .bind(&sub_id)
-                .bind(&sub_name)
-                .bind(&owner)
-                .bind(&mat)
-                .bind(&spec)
-                .bind(&unit)
-                .bind(unit_price)
-                .bind(entry_qty)
-                .bind(design_qty)
-                .bind(loss_rate)
-                .bind(theory_use_qty)
-                .bind(actual_use_qty)
-                .bind(stock_qty)
-                .bind(save_over_qty)
-                .bind(save_over_amount)
-                .bind(save_rate)
-                .bind(deduct_amount)
-                .bind(&remark)
-                .bind(now)
-                .bind(now)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+                out.push(json!({
+                    "sortOrder": sort_idx,
+                    "subcontractorId": sub_id,
+                    "laborTeamName": sub_name,
+                    "owner": owner,
+                    "materialName": mat,
+                    "spec": spec,
+                    "unit": unit,
+                    "unitPrice": unit_price,
+                    "entryQty": entry_qty,
+                    "designQty": design_qty,
+                    "lossRate": loss_rate,
+                    "theoryUseQty": theory_use_qty,
+                    "actualUseQty": actual_use_qty,
+                    "stockQty": stock_qty,
+                    "saveOverQty": save_over_qty,
+                    "saveOverAmount": save_over_amount,
+                    "saveRate": save_rate,
+                    "deductAmount": deduct_amount,
+                    "remark": remark,
+                }));
                 sort_idx += 1;
             }
+        }
+        Ok(out)
+    }
+
+    async fn insert_profit_loss_snapshot_rows_conn(
+        conn: &mut sqlx::SqliteConnection,
+        profit_loss_id: &str,
+        rows: &[Value],
+        now: i64,
+    ) -> DomainResult<()> {
+        for r in rows {
+            let did = Uuid::new_v4().simple().to_string();
+            sqlx::query(
+                r#"INSERT INTO monthly_profit_loss_details (
+                    id, profit_loss_id, sort_order, subcontractor_id, labor_team_name, owner,
+                    material_name, spec, unit, unit_price, entry_qty, design_qty, loss_rate,
+                    theory_use_qty, actual_use_qty, stock_qty, save_over_qty, save_over_amount,
+                    save_rate, deduct_amount, remark, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(&did)
+            .bind(profit_loss_id)
+            .bind(r.get("sortOrder").and_then(|v| v.as_i64()).unwrap_or(0))
+            .bind(r.get("subcontractorId").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(r.get("laborTeamName").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(r.get("owner").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(r.get("materialName").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(r.get("spec").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(r.get("unit").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(r.get("unitPrice").and_then(|v| v.as_f64()))
+            .bind(r.get("entryQty").and_then(|v| v.as_f64()))
+            .bind(r.get("designQty").and_then(|v| v.as_f64()))
+            .bind(r.get("lossRate").and_then(|v| v.as_f64()))
+            .bind(r.get("theoryUseQty").and_then(|v| v.as_f64()))
+            .bind(r.get("actualUseQty").and_then(|v| v.as_f64()))
+            .bind(r.get("stockQty").and_then(|v| v.as_f64()))
+            .bind(r.get("saveOverQty").and_then(|v| v.as_f64()))
+            .bind(r.get("saveOverAmount").and_then(|v| v.as_f64()))
+            .bind(r.get("saveRate").and_then(|v| v.as_f64()))
+            .bind(r.get("deductAmount").and_then(|v| v.as_f64()))
+            .bind(r.get("remark").and_then(|v| v.as_str()).unwrap_or(""))
+            .bind(now)
+            .bind(now)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
         }
         Ok(())
     }
@@ -1170,6 +1201,12 @@ impl LocalStore {
         let six_savings = num_from_val(input.get("sixSavingsAmount")).map(|x| calc_round2(Some(x)));
         let total_deduct = num_from_val(input.get("totalDeductAmount")).map(|x| calc_round2(Some(x)));
 
+        let empty_manual = HashMap::new();
+        let rows = self
+            .compute_profit_loss_snapshot_rows(project_id, &period, &empty_manual)
+            .await?;
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             r#"INSERT INTO monthly_profit_losses (
                 id, project_id, period, six_savings_amount, total_deduct_amount, remark,
@@ -1185,13 +1222,12 @@ impl LocalStore {
         .bind(user_id)
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
-        let empty_manual = HashMap::new();
-        self.build_profit_loss_snapshot_rows(&id, project_id, &period, &empty_manual)
-            .await?;
+        Self::insert_profit_loss_snapshot_rows_conn(&mut tx, &id, &rows, now).await?;
+        tx.commit().await.map_err(db_err)?;
 
         self.get_profit_loss_detail(project_id, &id)
             .await?
@@ -1296,9 +1332,10 @@ impl LocalStore {
             Some(current.remark.clone())
         };
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        sqlx::query(
-            "UPDATE monthly_profit_losses SET six_savings_amount = ?, total_deduct_amount = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE monthly_profit_losses SET six_savings_amount = ?, total_deduct_amount = ?, remark = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(six_savings)
         .bind(total_deduct)
@@ -1306,9 +1343,15 @@ impl LocalStore {
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .bind(current.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "月度盈亏分析记录已被其他用户修改或删除，请刷新后重试".into(),
+            ));
+        }
 
         for (did, owner_opt, deduct, dremark_opt) in detail_patches {
             let mut set_parts = vec!["deduct_amount = ?".to_string(), "updated_at = ?".to_string()];
@@ -1331,10 +1374,11 @@ impl LocalStore {
             }
             q.bind(&did)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_profit_loss_detail(project_id, id)
             .await?
@@ -1374,23 +1418,32 @@ impl LocalStore {
             prev_manual.insert(k, (d.owner, d.deduct_amount, d.remark));
         }
 
+        let rows = self
+            .compute_profit_loss_snapshot_rows(project_id, &current.period, &prev_manual)
+            .await?;
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
 
-        self.build_profit_loss_snapshot_rows(id, project_id, &current.period, &prev_manual)
-            .await?;
+        Self::insert_profit_loss_snapshot_rows_conn(&mut tx, id, &rows, now).await?;
 
-        sqlx::query(
-            "UPDATE monthly_profit_losses SET version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE monthly_profit_losses SET version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
-        .bind(now_ms())
+        .bind(now)
         .bind(id)
-        .execute(&self.pool)
+        .bind(project_id)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("月度盈亏分析记录不存在".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_profit_loss_detail(project_id, id)
             .await?
@@ -1407,21 +1460,26 @@ impl LocalStore {
         .await
         .map_err(db_err)?
         .ok_or_else(|| DomainError::NotFound("月度盈亏分析记录不存在".into()))?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM monthly_profit_loss_details WHERE profit_loss_id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         let now = now_ms();
-        sqlx::query(
-            "UPDATE monthly_profit_losses SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ?",
+        let res = sqlx::query(
+            "UPDATE monthly_profit_losses SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .bind(project_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("月度盈亏分析记录不存在".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
 

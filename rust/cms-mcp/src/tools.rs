@@ -17,6 +17,28 @@ pub fn list_resources_value() -> Value {
     json!({ "resources": v["resources"] })
 }
 
+pub async fn list_resources_with_dicts(client: &CmsClient) -> Value {
+    let mut base = list_resources_value();
+    let codes = match client.dict_types("resources/list").await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[cms-mcp] dict_types failed: {}", e);
+            Vec::new()
+        }
+    };
+    if let Some(arr) = base.get_mut("resources").and_then(|r| r.as_array_mut()) {
+        for code in codes {
+            arr.push(json!({
+                "uri": format!("cms://dict/{}", code),
+                "name": format!("dict:{}", code),
+                "description": format!("数据字典 {} 选项", code),
+                "mimeType": "application/json",
+            }));
+        }
+    }
+    base
+}
+
 pub fn list_resource_templates_value() -> Value {
     let v: Value = serde_json::from_str(GOLDEN_JSON).expect("valid golden json");
     json!({ "resourceTemplates": v["resourceTemplates"] })
@@ -394,6 +416,22 @@ fn validate_args(name: &str, args: &Value) -> Result<(), String> {
     if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
         for (k, val) in obj {
             if let Some(ps) = props.get(k) {
+                if !val.is_null() {
+                    if let Some(expected_ty) = ps.get("type").and_then(|t| t.as_str()) {
+                        let type_ok = match expected_ty {
+                            "string" => val.is_string(),
+                            "number" => val.is_number(),
+                            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+                            "boolean" => val.is_boolean(),
+                            "object" => val.is_object(),
+                            "array" => val.is_array(),
+                            _ => true,
+                        };
+                        if !type_ok {
+                            return Err(format!("MCP error -32602: Invalid arguments for tool {}: Expected {} at {}", name, expected_ty, k));
+                        }
+                    }
+                }
                 if let Some(enums) = ps.get("enum").and_then(|e| e.as_array()) {
                     if !enums.contains(val) {
                         return Err(format!("MCP error -32602: Invalid arguments for tool {}: Invalid enum value at {}", name, k));

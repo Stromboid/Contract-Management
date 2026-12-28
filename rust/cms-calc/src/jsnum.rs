@@ -154,6 +154,10 @@ pub fn js_number_parse(s: &str) -> f64 {
     if body == "Infinity" {
         return sign * f64::INFINITY;
     }
+    // JS Number("inf") / Number("infinity") 是 NaN，不能交给 Rust f64::from_str
+    if body.eq_ignore_ascii_case("inf") || body.eq_ignore_ascii_case("infinity") {
+        return f64::NAN;
+    }
     // 其余交给 Rust parse（对合法十进制串与 JS 同为最近 double）
     match t.parse::<f64>() {
         Ok(v) => v,
@@ -168,7 +172,23 @@ fn is_hex(s: &str) -> bool {
 fn u128_from_radix(s: &str, radix: u32) -> f64 {
     match u128::from_str_radix(s, radix) {
         Ok(v) => v as f64,
-        Err(_) => f64::NAN,
+        Err(_) => {
+            let mut acc = 0.0f64;
+            let base = radix as f64;
+            for b in s.bytes() {
+                let d = match b {
+                    b'0'..=b'9' => (b - b'0') as u32,
+                    b'a'..=b'f' => (b - b'a' + 10) as u32,
+                    b'A'..=b'F' => (b - b'A' + 10) as u32,
+                    _ => return f64::NAN,
+                };
+                if d >= radix {
+                    return f64::NAN;
+                }
+                acc = acc * base + d as f64;
+            }
+            acc
+        }
     }
 }
 
@@ -198,6 +218,11 @@ mod tests {
         assert_eq!(js_number_parse("   "), 0.0);
         assert_eq!(js_number_parse("0x10"), 16.0);
         assert!(js_number_parse("1_000").is_nan());
+        assert!(js_number_parse("inf").is_nan());
+        assert!(js_number_parse("-infinity").is_nan());
+        assert_eq!(js_number_parse("Infinity"), f64::INFINITY);
+        assert!(js_number_parse("0xffffffffffffffffffffffffffffffff0").is_finite());
+        assert_eq!(js_number_parse("0xffffffffffffffffffffffffffffffff0"), 5.444517870735016e39);
         assert_eq!(js_number_parse("1234.56"), 1234.56);
         assert!(js_number_parse("Infinity").is_infinite());
         assert!(js_number_parse("abc").is_nan());

@@ -53,7 +53,7 @@ impl McpServer {
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 Ok(tools::call_tool(&self.client, name, &args).await)
             }
-            "resources/list" => Ok(tools::list_resources_value()),
+            "resources/list" => Ok(tools::list_resources_with_dicts(&self.client).await),
             "resources/templates/list" => Ok(tools::list_resource_templates_value()),
             "resources/read" => {
                 let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
@@ -153,7 +153,7 @@ impl McpServer {
                 loop {
                     ticker.tick().await;
                     let cutoff = chrono::Utc::now().timestamp_millis() - ttl_ms;
-                    sessions.lock().unwrap().retain(|_, s| s.last_active_ms >= cutoff);
+                    sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.last_active_ms >= cutoff);
                 }
             });
         }
@@ -167,7 +167,12 @@ impl McpServer {
             .fallback(|| async { (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "not found, use /mcp" }))) })
             .with_state(state);
 
-        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
+        let bind_host = match host {
+            "localhost" => "127.0.0.1",
+            "::1" => "[::1]",
+            other => other,
+        };
+        let addr: std::net::SocketAddr = format!("{}:{}", bind_host, port)
             .parse()
             .map_err(|e| format!("非法监听地址: {}", e))?;
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("绑定 {} 失败: {}", addr, e))?;
@@ -185,6 +190,17 @@ fn is_initialize(val: &Value) -> bool {
     val.get("method").and_then(|m| m.as_str()) == Some("initialize")
 }
 
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(origin.trim()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        "app" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "tauri.localhost") | None),
+        _ => false,
+    }
+}
+
 async fn mcp_http_handler(
     State(st): State<Arc<HttpState>>,
     req: Request,
@@ -194,13 +210,7 @@ async fn mcp_http_handler(
     // 防浏览器 CSRF / DNS Rebinding：若请求携带 Origin（浏览器跨站简单请求），必须是本机回环来源；
     // 非浏览器 MCP 客户端（curl / Claude Desktop / stdio bridge）默认不带 Origin，不受影响。
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let o = origin.trim().to_lowercase();
-        let is_loopback_origin = o.starts_with("http://127.0.0.1")
-            || o.starts_with("https://127.0.0.1")
-            || o.starts_with("http://localhost")
-            || o.starts_with("https://localhost")
-            || o.starts_with("app://");
-        if !is_loopback_origin {
+        if !is_allowed_loopback_origin(origin) {
             return (
                 StatusCode::FORBIDDEN,
                 axum::Json(json!({ "error": "forbidden: 拒绝非本机来源 Origin 的跨站 MCP 请求" })),
@@ -221,13 +231,18 @@ async fn mcp_http_handler(
         }
     }
     if !st.expected_token.is_empty() {
-        let ok = headers
+        let bearer_ok = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .map(|t| t.trim() == st.expected_token)
             .unwrap_or(false);
-        if !ok {
+        let x_mcp_ok = headers
+            .get("x-mcp-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|t| t.trim() == st.expected_token)
+            .unwrap_or(false);
+        if !bearer_ok && !x_mcp_ok {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -266,9 +281,18 @@ async fn mcp_http_handler(
 
     // 处理批量 JSON-RPC 数组：必须先有合法会话（防无会话绕过）
     if let Some(arr) = body.as_array() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let has_valid_session = sid
             .as_ref()
-            .map(|id| st.server.sessions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id))
+            .map(|id| {
+                let mut sessions = st.server.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(s) = sessions.get_mut(id) {
+                    s.last_active_ms = now_ms;
+                    true
+                } else {
+                    false
+                }
+            })
             .unwrap_or(false);
         if !has_valid_session {
             return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "batch 请求需要有效的 Mcp-Session-Id（请先 initialize）" }))).into_response();
@@ -310,8 +334,24 @@ async fn mcp_http_handler(
     }
 
     if method == axum::http::Method::POST && is_initialize(&body) {
+        const MAX_MCP_SESSIONS: usize = 256;
+        const SESSION_TTL_MS: i64 = 30 * 60 * 1000;
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let new_sid = uuid::Uuid::new_v4().to_string();
-        st.server.sessions.lock().unwrap().insert(new_sid.clone(), SessionState { last_active_ms: chrono::Utc::now().timestamp_millis() });
+        {
+            let mut sessions = st.server.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.retain(|_, s| now_ms - s.last_active_ms < SESSION_TTL_MS);
+            if sessions.len() >= MAX_MCP_SESSIONS {
+                if let Some(oldest_key) = sessions
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_active_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    sessions.remove(&oldest_key);
+                }
+            }
+            sessions.insert(new_sid.clone(), SessionState { last_active_ms: now_ms });
+        }
         let resp = st.server.handle_rpc(&body).await.unwrap_or_else(|| json!({}));
         let mut r = (StatusCode::OK, axum::Json(resp)).into_response();
         if let Ok(hv) = HeaderValue::from_str(&new_sid) {
@@ -322,4 +362,21 @@ async fn mcp_http_handler(
     }
 
     (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "bad request: 缺少 Mcp-Session-Id（先发送 initialize 请求）" }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_loopback_origin;
+
+    #[test]
+    fn loopback_origin_rejects_prefix_spoofing() {
+        assert!(is_allowed_loopback_origin("http://localhost:5173"));
+        assert!(is_allowed_loopback_origin("https://127.0.0.1:8080"));
+        assert!(is_allowed_loopback_origin("http://[::1]:3000"));
+        assert!(is_allowed_loopback_origin("app://localhost"));
+        assert!(!is_allowed_loopback_origin("app://evil.com"));
+        assert!(!is_allowed_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_loopback_origin("https://evil.com"));
+    }
 }

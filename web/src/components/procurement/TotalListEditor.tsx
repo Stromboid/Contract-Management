@@ -129,10 +129,12 @@ export const TotalListEditorContent = forwardRef<TotalListContentRef, TotalListE
 
   useEffect(() => {
     if (!task) return;
+    let alive = true;
     setLoading(true);
     procurementTaskApi
       .totalList(task.id)
       .then((res: any) => {
+        if (!alive) return;
         const items: any[] = res?.data?.items ?? res?.items ?? [];
         setRows(
           items.map((i) => ({
@@ -150,8 +152,15 @@ export const TotalListEditorContent = forwardRef<TotalListContentRef, TotalListE
           })),
         );
       })
-      .catch(() => setRows([]))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (alive) setRows([]);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [task]);
 
   const materialOptions = useMemo(

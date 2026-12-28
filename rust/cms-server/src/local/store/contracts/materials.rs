@@ -64,21 +64,25 @@ impl LocalStore {
         if material_ids.is_empty() {
             return Err(DomainError::BadRequest("请选择要导入的物资".into()));
         }
-        let mut q = QueryBuilder::<Sqlite>::new(
-            "SELECT id FROM material_bases WHERE status = 1 AND deleted = 0 AND id IN (",
-        );
-        for (i, mid) in material_ids.iter().enumerate() {
-            if i > 0 {
-                q.push(", ");
+        let mut base_ids: Vec<String> = Vec::new();
+        for chunk in material_ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "SELECT id FROM material_bases WHERE status = 1 AND deleted = 0 AND id IN (",
+            );
+            for (i, mid) in chunk.iter().enumerate() {
+                if i > 0 {
+                    q.push(", ");
+                }
+                q.push_bind(mid.clone());
             }
-            q.push_bind(mid.clone());
+            q.push(")");
+            let rows: Vec<String> = q
+                .build_query_scalar()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            base_ids.extend(rows);
         }
-        q.push(")");
-        let base_ids: Vec<String> = q
-            .build_query_scalar()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
         if base_ids.is_empty() {
             return Err(DomainError::BadRequest("所选物资不存在或已停用".into()));
         }
@@ -93,6 +97,7 @@ impl LocalStore {
         let mut max_sort = has.len() as i64;
         let mut added = 0i64;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for bid in &base_ids {
             if has.contains(bid) {
                 continue;
@@ -108,11 +113,12 @@ impl LocalStore {
             .bind(max_sort)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             added += 1;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(json!({ "added": added, "skipped": (base_ids.len() as i64) - added }))
     }
 
@@ -175,17 +181,43 @@ impl LocalStore {
             .map(|r| {
                 let ca: i64 = r.try_get("created_at").unwrap_or(0);
                 let ua: i64 = r.try_get("updated_at").unwrap_or(0);
+                let qty: Option<f64> = r.try_get("qty").ok().flatten();
+                let price_before_tax: Option<f64> = r.try_get("price_before_tax").ok().flatten();
+                let tax_rate_pct: Option<f64> = r
+                    .try_get::<Option<f64>, _>("tax_rate_pct")
+                    .ok()
+                    .flatten()
+                    .or(c.tax_rate_pct);
+                let price_with_tax: Option<f64> = r
+                    .try_get::<Option<f64>, _>("price_with_tax")
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        match (price_before_tax, tax_rate_pct) {
+                            (Some(p), Some(tr)) => calc_price_with_tax_opt(Some(p), Some(tr)),
+                            (Some(p), None) => Some(p),
+                            _ => None,
+                        }
+                    });
+                let total_with_tax: Option<f64> = r
+                    .try_get::<Option<f64>, _>("total_with_tax")
+                    .ok()
+                    .flatten()
+                    .or_else(|| match (qty, price_with_tax) {
+                        (Some(q), Some(p)) => calc_total_with_tax_opt(Some(p), Some(q), 2),
+                        _ => None,
+                    });
                 ContractDraftMaterial {
                     id: r.try_get("id").unwrap_or_default(),
                     contract_id: r.try_get("contract_id").unwrap_or_default(),
                     material_base_id: r.try_get("material_base_id").unwrap_or_default(),
                     seq_no: r.try_get("seq_no").ok().flatten(),
                     unit: r.try_get("unit").ok().flatten(),
-                    qty: r.try_get("qty").ok().flatten(),
-                    price_before_tax: r.try_get("price_before_tax").ok().flatten(),
-                    tax_rate_pct: r.try_get("tax_rate_pct").ok().flatten(),
-                    price_with_tax: r.try_get("price_with_tax").ok().flatten(),
-                    total_with_tax: r.try_get("total_with_tax").ok().flatten(),
+                    qty,
+                    price_before_tax,
+                    tax_rate_pct,
+                    price_with_tax,
+                    total_with_tax,
                     remark: r.try_get("remark").ok().flatten(),
                     sort_order: r.try_get("sort_order").unwrap_or(0),
                     created_at: fmt_ms(ca),
@@ -218,23 +250,27 @@ impl LocalStore {
                 "请先在「物料编码清单」中勾选物资".into(),
             ));
         }
-        let mut q = QueryBuilder::<Sqlite>::new(
-            "SELECT material_base_id FROM contract_material_pools WHERE contract_id = ",
-        );
-        q.push_bind(contract_id.to_string());
-        q.push(" AND material_base_id IN (");
-        for (i, mid) in material_base_ids.iter().enumerate() {
-            if i > 0 {
-                q.push(", ");
+        let mut pool_ids: Vec<String> = Vec::new();
+        for chunk in material_base_ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "SELECT material_base_id FROM contract_material_pools WHERE contract_id = ",
+            );
+            q.push_bind(contract_id.to_string());
+            q.push(" AND material_base_id IN (");
+            for (i, mid) in chunk.iter().enumerate() {
+                if i > 0 {
+                    q.push(", ");
+                }
+                q.push_bind(mid.clone());
             }
-            q.push_bind(mid.clone());
+            q.push(") ORDER BY sort_order ASC");
+            let rows: Vec<String> = q
+                .build_query_scalar()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            pool_ids.extend(rows);
         }
-        q.push(") ORDER BY sort_order ASC");
-        let pool_ids: Vec<String> = q
-            .build_query_scalar()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
         if pool_ids.is_empty() {
             return Err(DomainError::BadRequest(
                 "所选物资不在本合同的物料编码清单中".into(),
@@ -258,6 +294,7 @@ impl LocalStore {
             .unwrap_or(0);
         let mut added = 0i64;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for mid in &pool_ids {
             if has.contains(mid) {
                 continue;
@@ -275,11 +312,12 @@ impl LocalStore {
             .bind(max_sort)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             added += 1;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(json!({ "added": added, "skipped": (pool_ids.len() as i64) - added }))
     }
 
@@ -305,23 +343,26 @@ impl LocalStore {
             .filter_map(|r| str_field(r, "id"))
             .collect();
         if !row_ids.is_empty() {
-            let mut q = QueryBuilder::<Sqlite>::new(
-                "SELECT COUNT(*) FROM contract_draft_materials WHERE contract_id = ",
-            );
-            q.push_bind(contract_id.to_string());
-            q.push(" AND id IN (");
-            for (i, rid) in row_ids.iter().enumerate() {
-                if i > 0 {
-                    q.push(", ");
+            let mut owned_cnt: i64 = 0;
+            for chunk in row_ids.chunks(500) {
+                let mut q = QueryBuilder::<Sqlite>::new(
+                    "SELECT COUNT(*) FROM contract_draft_materials WHERE contract_id = ",
+                );
+                q.push_bind(contract_id.to_string());
+                q.push(" AND id IN (");
+                for (i, rid) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        q.push(", ");
+                    }
+                    q.push_bind(rid.clone());
                 }
-                q.push_bind(rid.clone());
+                q.push(")");
+                owned_cnt += q
+                    .build_query_scalar::<i64>()
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db_err)?;
             }
-            q.push(")");
-            let owned_cnt: i64 = q
-                .build_query_scalar()
-                .fetch_one(&self.pool)
-                .await
-                .map_err(db_err)?;
             if owned_cnt != row_ids.len() as i64 {
                 return Err(DomainError::NotFound("清单行不存在".into()));
             }
@@ -425,6 +466,7 @@ impl LocalStore {
         .await
         .map_err(db_err)?;
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         for r in rows {
             let rid: String = r.try_get("id").unwrap_or_default();
             let pb: Option<f64> = r.try_get("price_before_tax").ok().flatten();
@@ -439,10 +481,11 @@ impl LocalStore {
             .bind(twt)
             .bind(now)
             .bind(&rid)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -451,24 +494,29 @@ impl LocalStore {
         contract_id: &str,
         material_ids: &[String],
     ) -> DomainResult<()> {
-        let mut q = QueryBuilder::<Sqlite>::new(
-            "SELECT id, unit FROM material_bases WHERE status = 1 AND deleted = 0 AND id IN (",
-        );
-        for (i, mid) in material_ids.iter().enumerate() {
-            if i > 0 {
-                q.push(", ");
+        let mut bases = Vec::new();
+        for chunk in material_ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new(
+                "SELECT id, unit FROM material_bases WHERE status = 1 AND deleted = 0 AND id IN (",
+            );
+            for (i, mid) in chunk.iter().enumerate() {
+                if i > 0 {
+                    q.push(", ");
+                }
+                q.push_bind(mid.clone());
             }
-            q.push_bind(mid.clone());
+            q.push(")");
+            let rows = q.build().fetch_all(&self.pool).await.map_err(db_err)?;
+            bases.extend(rows);
         }
-        q.push(")");
-        let bases = q.build().fetch_all(&self.pool).await.map_err(db_err)?;
         if bases.is_empty() {
             return Ok(());
         }
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM contract_materials WHERE contract_id = ?")
             .bind(contract_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         for (i, b) in bases.iter().enumerate() {
@@ -485,10 +533,11 @@ impl LocalStore {
             .bind((i + 1) as i64)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -544,15 +593,25 @@ impl LocalStore {
             .await
             .map_err(db_err)?;
         }
-        sqlx::query(
-            "UPDATE contracts SET status = 'APPROVING', version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contracts SET status = 'APPROVING', version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(now)
         .bind(contract_id)
+        .bind(c.version)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict(
+                "合同已被其他用户修改或删除，请刷新后重试".into(),
+            ));
+        }
         tx.commit().await.map_err(db_err)?;
+
+        if let Some(ref tid) = c.task_id {
+            let _ = self.sync_contract_status(tid).await;
+        }
 
         let mut resp = json!({
             "pushed": drafts.len(),

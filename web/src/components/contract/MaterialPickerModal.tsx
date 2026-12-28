@@ -14,11 +14,13 @@ import { materialApi } from '@/api/business';
 export function MaterialPickerModal({
   open,
   excludeIds = [],
+  confirmLoading = false,
   onCancel,
   onOk,
 }: {
   open: boolean;
   excludeIds?: string[];
+  confirmLoading?: boolean;
   onCancel: () => void;
   onOk: (ids: string[]) => void;
 }) {
@@ -84,6 +86,7 @@ export function MaterialPickerModal({
       open={open}
       onCancel={onCancel}
       onOk={() => onOk(selected)}
+      confirmLoading={confirmLoading}
       okText={`确认添加${selected.length ? `（${selected.length}）` : ''}`}
       cancelText="取消"
       width={900}

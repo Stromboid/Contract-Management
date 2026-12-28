@@ -64,7 +64,26 @@ pub fn safe_join(root: &Path, key: &str) -> Result<PathBuf, String> {
     if !is_safe_key(key) {
         return Err(format!("非法存储键: {}", key));
     }
-    Ok(root.join(key))
+    // 逐级检查路径段，即使目标文件尚未创建也拒绝经过符号链接目录
+    let mut cur = root.to_path_buf();
+    for seg in key.split('/') {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("拒绝符号链接存储路径: {}", key));
+            }
+        }
+    }
+    let joined = root.join(key);
+    // 若路径已存在，拒绝解析后越出 root 的路径
+    if std::fs::symlink_metadata(&joined).is_ok() {
+        if let (Ok(canon_root), Ok(canon_target)) = (std::fs::canonicalize(root), std::fs::canonicalize(&joined)) {
+            if !canon_target.starts_with(&canon_root) {
+                return Err(format!("存储路径越出根目录: {}", key));
+            }
+        }
+    }
+    Ok(joined)
 }
 
 #[derive(Clone)]
@@ -254,9 +273,24 @@ impl AttachmentStorage for S3Storage {
     }
 
     async fn promote(&self, staging_key: &str, final_key: &str) -> Result<(), String> {
-        self.client.copy_object(staging_key, final_key).await?;
-        self.client.delete_object(staging_key).await?;
-        Ok(())
+        if !is_safe_key(staging_key) || !is_safe_key(final_key) {
+            return Err("非法 S3 存储键".into());
+        }
+        match self.client.copy_object(staging_key, final_key).await {
+            Ok(()) => {
+                // 复制已成功，删除暂存键失败不应中断提交（由后续 reconcile 兜底）
+                let _ = self.client.delete_object(staging_key).await;
+                Ok(())
+            }
+            Err(e) => {
+                if self.client.head_object(final_key).await?.is_some()
+                    && self.client.head_object(staging_key).await?.is_none()
+                {
+                    return Ok(());
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn size(&self, key: &str) -> Result<Option<u64>, String> {
@@ -292,7 +326,19 @@ impl AttachmentStorage for S3Storage {
     }
 
     async fn list_keys(&self) -> Result<Vec<String>, String> {
-        Ok(self.client.list_objects("").await?.into_iter().map(|o| o.key).collect())
+        let prefix = if self.client.cfg().prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.client.cfg().prefix)
+        };
+        Ok(self
+            .client
+            .list_objects(&prefix)
+            .await?
+            .into_iter()
+            .map(|o| self.client.strip_prefix(&o.key).to_string())
+            .filter(|k| !k.is_empty() && !k.starts_with(".staging/"))
+            .collect())
     }
 
     async fn ensure_ready(&self) -> Result<(), String> {
@@ -423,6 +469,9 @@ impl MetaDb {
         }
     }
 
+    /// 插入或覆盖同键 `pending` 记录，并返回实际落库行 ID；
+    /// 若同 `storage_key` 已存在 `committed` 记录则返回 Err，避免物理覆盖导致元数据/文件漂移。
+    #[allow(clippy::too_many_arguments)]
     pub async fn insert_pending(
         &self,
         id: &str,
@@ -432,15 +481,16 @@ impl MetaDb {
         size_bytes: u64,
         sha256: &str,
         meta: PendingBlobMeta<'_>,
-    ) -> Result<(), String> {
-        match self {
+    ) -> Result<String, String> {
+        let row_id: Option<String> = match self {
             MetaDb::Postgres(pool) => {
-                sqlx::query(
+                sqlx::query_scalar(
                     r#"INSERT INTO cms_attachment_blobs
                        (id, storage_key, staging_key, driver, size_bytes, sha256, status, project_id, uploader_id, idempotency_key, original_name, mime_declared)
                        VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11)
                        ON CONFLICT (storage_key) DO UPDATE SET size_bytes=EXCLUDED.size_bytes, sha256=EXCLUDED.sha256, staging_key=EXCLUDED.staging_key, updated_at=now()
-                       WHERE cms_attachment_blobs.status = 'pending'"#,
+                       WHERE cms_attachment_blobs.status = 'pending'
+                       RETURNING id"#,
                 )
                 .bind(id)
                 .bind(storage_key)
@@ -453,18 +503,19 @@ impl MetaDb {
                 .bind(meta.idempotency_key)
                 .bind(meta.original_name)
                 .bind(meta.mime)
-                .execute(pool)
+                .fetch_optional(pool)
                 .await
-                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?;
+                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?
             }
             MetaDb::Sqlite(pool) => {
                 let now = Utc::now().timestamp_millis();
-                sqlx::query(
+                sqlx::query_scalar(
                     r#"INSERT INTO cms_attachment_blobs
                        (id, storage_key, staging_key, driver, size_bytes, sha256, status, project_id, uploader_id, idempotency_key, original_name, mime_declared, created_at, updated_at)
                        VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10,?11,?12,?12)
                        ON CONFLICT (storage_key) DO UPDATE SET size_bytes=excluded.size_bytes, sha256=excluded.sha256, staging_key=excluded.staging_key, updated_at=excluded.updated_at
-                       WHERE cms_attachment_blobs.status = 'pending'"#,
+                       WHERE cms_attachment_blobs.status = 'pending'
+                       RETURNING id"#,
                 )
                 .bind(id)
                 .bind(storage_key)
@@ -478,22 +529,23 @@ impl MetaDb {
                 .bind(meta.original_name)
                 .bind(meta.mime)
                 .bind(now)
-                .execute(pool)
+                .fetch_optional(pool)
                 .await
-                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?;
+                .map_err(|e| format!("写入 pending 附件记录失败: {}", e))?
             }
-        }
-        Ok(())
+        };
+        row_id.ok_or_else(|| format!("附件键 {} 已存在 committed 记录，拒绝覆盖", storage_key))
     }
 
     pub async fn mark_committed(&self, id: &str) -> Result<(), String> {
-        match self {
+        let affected = match self {
             MetaDb::Postgres(pool) => {
                 sqlx::query(r#"UPDATE cms_attachment_blobs SET status='committed', committed_at=now(), updated_at=now() WHERE id=$1"#)
                     .bind(id)
                     .execute(pool)
                     .await
-                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?;
+                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?
+                    .rows_affected()
             }
             MetaDb::Sqlite(pool) => {
                 let now = Utc::now().timestamp_millis();
@@ -502,7 +554,50 @@ impl MetaDb {
                     .bind(now)
                     .execute(pool)
                     .await
-                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?;
+                    .map_err(|e| format!("更新附件 committed 状态失败: {}", e))?
+                    .rows_affected()
+            }
+        };
+        if affected == 0 {
+            return Err(format!("更新附件 committed 状态失败: 记录 {} 不存在", id));
+        }
+        Ok(())
+    }
+
+    pub async fn mark_restored_committed(
+        &self,
+        storage_key: &str,
+        size_bytes: u64,
+        sha256: &str,
+    ) -> Result<(), String> {
+        match self {
+            MetaDb::Postgres(pool) => {
+                sqlx::query(
+                    r#"UPDATE cms_attachment_blobs
+                       SET status='committed', size_bytes=$2, sha256=$3, committed_at=COALESCE(committed_at, now()), updated_at=now()
+                       WHERE storage_key=$1"#,
+                )
+                .bind(storage_key)
+                .bind(size_bytes as i64)
+                .bind(sha256)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("更新恢复附件 committed 状态失败: {}", e))?;
+            }
+            MetaDb::Sqlite(pool) => {
+                let now = Utc::now().timestamp_millis();
+                sqlx::query(
+                    r#"UPDATE cms_attachment_blobs
+                       SET status='committed', size_bytes=?2, sha256=?3, committed_at=COALESCE(committed_at, ?4), updated_at=?4
+                       WHERE storage_key=?1"#,
+                )
+                .bind(storage_key)
+                .bind(size_bytes as i64)
+                .bind(sha256)
+                .bind(now)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("更新恢复附件 committed 状态失败: {}", e))?;
             }
         }
         Ok(())
@@ -543,6 +638,51 @@ impl MetaDb {
         Ok(())
     }
 
+    pub async fn has_committed_storage_key(&self, storage_key: &str) -> Result<bool, String> {
+        let exists: bool = match self {
+            MetaDb::Postgres(pool) => {
+                sqlx::query_scalar(
+                    r#"SELECT EXISTS(SELECT 1 FROM cms_attachment_blobs WHERE storage_key=$1 AND status='committed')"#,
+                )
+                .bind(storage_key)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| format!("检查已提交附件 key 失败: {}", e))?
+            }
+            MetaDb::Sqlite(pool) => {
+                let n: i64 = sqlx::query_scalar(
+                    r#"SELECT EXISTS(SELECT 1 FROM cms_attachment_blobs WHERE storage_key=?1 AND status='committed')"#,
+                )
+                .bind(storage_key)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| format!("检查已提交附件 key 失败: {}", e))?;
+                n != 0
+            }
+        };
+        Ok(exists)
+    }
+
+    pub async fn delete_restored_row_by_id(&self, id: &str) -> Result<(), String> {
+        match self {
+            MetaDb::Postgres(pool) => {
+                sqlx::query(r#"DELETE FROM cms_attachment_blobs WHERE id=$1"#)
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| format!("回滚恢复附件记录失败: {}", e))?;
+            }
+            MetaDb::Sqlite(pool) => {
+                sqlx::query(r#"DELETE FROM cms_attachment_blobs WHERE id=?1"#)
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| format!("回滚恢复附件记录失败: {}", e))?;
+            }
+        }
+        Ok(())
+    }
+
     /// 执行两阶段提交（stage 文件已写入暂存区后调用）：
     /// 1. 幂等键命中 `committed` 直接返回既有正式键并清理新暂存文件；
     /// 2. DB 事务外写 `pending`（或事务内关联后 commit）；
@@ -569,20 +709,31 @@ impl MetaDb {
                         deduplicated: true,
                     });
                 }
+                if existing.storage_key != final_key {
+                    let _ = self.mark_orphan_or_delete_row(&existing.id).await;
+                }
             }
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
-        self.insert_pending(
-            &id,
-            final_key,
-            staging_key,
-            storage.driver_name(),
-            size,
-            sha256,
-            meta,
-        )
-        .await?;
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let id = match self
+            .insert_pending(
+                &new_id,
+                final_key,
+                staging_key,
+                storage.driver_name(),
+                size,
+                sha256,
+                meta,
+            )
+            .await
+        {
+            Ok(actual_id) => actual_id,
+            Err(e) => {
+                let _ = storage.delete(staging_key).await;
+                return Err(e);
+            }
+        };
 
         if let Err(e) = storage.promote(staging_key, final_key).await {
             let _ = storage.delete(staging_key).await;
@@ -617,12 +768,17 @@ impl MetaDb {
                     let key: String = r.get("storage_key");
                     let staging_key: String = r.get("staging_key");
                     let expected_sz: i64 = r.get("size_bytes");
-                    if let Some(sz) = storage.size(&key).await? {
-                        // 必须核对文件大小与登记大小一致，防止把半截/旧文件误标为 committed
-                        if sz as i64 == expected_sz {
-                            self.mark_committed(&id).await?;
-                            fixed += 1;
+                    let actual_sz = match storage.size(&key).await {
+                        Ok(sz) => sz,
+                        Err(e) => {
+                            eprintln!("[reconcile_pending] size({}) failed: {}", key, e);
+                            continue;
                         }
+                    };
+                    if actual_sz == Some(expected_sz as u64) {
+                        // 必须核对文件大小与登记大小一致，防止把半截/旧文件误标为 committed
+                        self.mark_committed(&id).await?;
+                        fixed += 1;
                     } else {
                         let old: Option<i64> = sqlx::query_scalar(r#"SELECT (EXTRACT(EPOCH FROM (now() - updated_at)) * 1000)::bigint FROM cms_attachment_blobs WHERE id=$1 AND status='pending'"#)
                             .bind(&id)
@@ -654,11 +810,18 @@ impl MetaDb {
                     let key: String = r.get("storage_key");
                     let staging_key: String = r.get("staging_key");
                     let updated: i64 = r.get("updated_at");
-                    if storage.size(&key).await? == Some(sqlx::Row::get::<i64, _>(&r, "size_bytes") as u64) {
+                    let actual_sz = match storage.size(&key).await {
+                        Ok(sz) => sz,
+                        Err(e) => {
+                            eprintln!("[reconcile_pending] size({}) failed: {}", key, e);
+                            continue;
+                        }
+                    };
+                    if actual_sz == Some(sqlx::Row::get::<i64, _>(&r, "size_bytes") as u64) {
                         self.mark_committed(&id).await?;
                         fixed += 1;
                     } else if updated < cutoff_ms {
-                        // 仅清理暂存键，不触碰正式键文件
+                        // 先原子移除仍为 pending 的 DB 记录，再清理对应的暂存键（绝不 delete 正式 storage_key）
                         let deleted = sqlx::query("DELETE FROM cms_attachment_blobs WHERE id=?1 AND status='pending'")
                             .bind(&id)
                             .execute(pool)

@@ -21,7 +21,7 @@ import {
   type PriceCompareRow,
 } from '@/utils/frameworkExplanation';
 // 询价最低价规则收敛到统一引擎（前后端单一实现，避免前端 Math.min 与服务端口径漂移）
-import { lowestPriceSuppliers } from '@cms/calc/procurement';
+import { lowestPriceSuppliers } from '@/utils/calcWasm';
 import { TextArea } from '@/components/controls';
 
 /** 采购任务行（列表精简） */
@@ -153,13 +153,14 @@ export function FrameworkExplanation() {
     },
     publishSuccessMessage: '已发布，框架协议事前说明状态变更为「已完成」',
   });
-  const { taskId, form, setForm, patchForm, editable } = sf;
+  const { taskId, form, setForm, setDirty, patchForm, editable } = sf;
 
   const updateRow = (
     field: 'inquiryRows' | 'priceCompareRows' | 'costRows' | 'referenceSuppliers',
     key: string,
     patch: Record<string, unknown>,
   ) => {
+    setDirty(true);
     setForm((f) => ({
       ...f,
       [field]: (f[field] as Keyed<unknown>[]).map((r) => (r.key === key ? { ...r, ...patch } : r)),
@@ -169,6 +170,7 @@ export function FrameworkExplanation() {
     field: 'inquiryRows' | 'priceCompareRows' | 'costRows' | 'referenceSuppliers',
     key: string,
   ) => {
+    setDirty(true);
     setForm((f) => ({
       ...f,
       [field]: (f[field] as Keyed<unknown>[]).filter((r) => r.key !== key),
@@ -181,6 +183,7 @@ export function FrameworkExplanation() {
     setImporting(true);
     try {
       const res: any = await procurementTaskApi.importPriceCompare(taskId);
+      setDirty(true);
       setForm((f) => ({
         ...f,
         priceCompareRows: withKeys(res?.priceCompareRows ?? []),
@@ -359,6 +362,7 @@ export function FrameworkExplanation() {
   ];
 
   const addRow = (field: 'inquiryRows' | 'priceCompareRows' | 'costRows' | 'referenceSuppliers') => {
+    setDirty(true);
     setForm((f) => {
       if (field === 'inquiryRows') {
         const blank: Keyed<InquiryRow> = {
@@ -413,6 +417,7 @@ export function FrameworkExplanation() {
       message.warning('询价情况表中暂无有效报价（单位 + 总价），无法自动填充');
       return;
     }
+    setDirty(true);
     setForm((f) => ({
       ...f,
       referenceSuppliers: winners.map((r) => ({ key: nextKey(), supplier: r.supplier, amount: r.amount })),
@@ -638,7 +643,10 @@ export function FrameworkExplanation() {
                   onChange={(info) => {
                     const list = info.fileList.filter((f) => f.status !== 'removed');
                     setFileList(list);
-                    if (info.file.status === 'done') message.success(`「${info.file.name}」上传成功`);
+                    if (info.file.status === 'done') {
+                      setDirty(true);
+                      message.success(`「${info.file.name}」上传成功`);
+                    }
                     if (info.file.status === 'error') message.error(`「${info.file.name}」上传失败`);
                   }}
                 >
@@ -663,7 +671,10 @@ export function FrameworkExplanation() {
                         size="small"
                         danger
                         icon={<DeleteOutlined />}
-                        onClick={() => setFileList((l) => l.filter((x) => x.uid !== f.uid))}
+                        onClick={() => {
+                          setFileList((l) => l.filter((x) => x.uid !== f.uid));
+                          setDirty(true);
+                        }}
                       >
                         移除
                       </Button>

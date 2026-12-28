@@ -1,6 +1,6 @@
 //! 本地独立模式 S3 配置、同步与备份接口。
 
-use super::authenticate_local;
+use super::{authenticate_local, require_permission};
 use crate::auth::{request_id_from_headers, ApiError};
 use crate::local::s3::S3Config;
 use crate::local::store::LocalStore;
@@ -96,7 +96,8 @@ pub async fn get_s3_config(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let store = &state.store;
     let rid = request_id_from_headers(&headers);
-    let _auth = authenticate_local(store, &headers, &Method::GET).await?;
+    let auth = authenticate_local(store, &headers, &Method::GET).await?;
+    require_permission(&auth, &["system:config", "offline:view"], rid.clone())?;
     let cfg = store
         .get_s3_config()
         .await
@@ -111,7 +112,8 @@ pub async fn put_s3_config(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let store = &state.store;
     let rid = request_id_from_headers(&headers);
-    let _auth = authenticate_local(store, &headers, &Method::PUT).await?;
+    let auth = authenticate_local(store, &headers, &Method::PUT).await?;
+    require_permission(&auth, &["system:config"], rid.clone())?;
     let cfg = merge_s3_config(store, &body)
         .await
         .map_err(|e| ApiError::from_domain(e, rid.clone()))?;
@@ -132,7 +134,8 @@ pub async fn test_s3_config(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let store = &state.store;
     let rid = request_id_from_headers(&headers);
-    let _auth = authenticate_local(store, &headers, &Method::POST).await?;
+    let auth = authenticate_local(store, &headers, &Method::POST).await?;
+    require_permission(&auth, &["system:config"], rid.clone())?;
     let cfg = merge_s3_config(store, &body)
         .await
         .map_err(|e| ApiError::from_domain(e, rid.clone()))?;
@@ -157,10 +160,14 @@ pub async fn run_sync_handler(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let store = &state.store;
     let rid = request_id_from_headers(&headers);
-    let _auth = authenticate_local(store, &headers, &Method::POST).await?;
-    let report = run_sync(store)
-        .await
-        .map_err(|e| ApiError::upstream(format!("同步失败: {}", e), rid.clone()))?;
+    let auth = authenticate_local(store, &headers, &Method::POST).await?;
+    require_permission(&auth, &["system:config"], rid.clone())?;
+    let report = run_sync(store).await.map_err(|e| match e {
+        cms_domain::DomainError::BadRequest(_)
+        | cms_domain::DomainError::Forbidden(_)
+        | cms_domain::DomainError::NotFound(_) => ApiError::from_domain(e, rid.clone()),
+        other => ApiError::upstream(format!("同步失败: {}", other), rid.clone()),
+    })?;
     Ok(Json(ApiResponse::ok_with_request_id(
         serde_json::to_value(report).unwrap_or(Value::Null),
         rid,
@@ -173,7 +180,8 @@ pub async fn sync_status(
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let store = &state.store;
     let rid = request_id_from_headers(&headers);
-    let _auth = authenticate_local(store, &headers, &Method::GET).await?;
+    let auth = authenticate_local(store, &headers, &Method::GET).await?;
+    require_permission(&auth, &["system:config", "offline:view"], rid.clone())?;
     let cfg = store
         .get_s3_config()
         .await
@@ -208,7 +216,8 @@ pub async fn local_backup(
     headers: HeaderMap,
 ) -> Result<Json<ApiResponse<Value>>, ApiError> {
     let rid = request_id_from_headers(&headers);
-    let _auth = authenticate_local(&state.store, &headers, &Method::POST).await?;
+    let auth = authenticate_local(&state.store, &headers, &Method::POST).await?;
+    require_permission(&auth, &["system:config"], rid.clone())?;
     let info = crate::local::backup::create_backup(&state.store)
         .await
         .map_err(|e| ApiError::internal(format!("本地备份失败: {}", e), rid.clone()))?;

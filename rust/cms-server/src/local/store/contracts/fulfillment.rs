@@ -323,14 +323,17 @@ impl LocalStore {
         }
         self.assert_contract_writable(Some(contract_id), "删除履约节点")
             .await?;
-        sqlx::query(
-            "UPDATE contract_fulfillments SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE contract_fulfillments SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now_ms())
         .bind(milestone_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("履约节点不存在".into()));
+        }
         Ok(true)
     }
 
@@ -576,6 +579,11 @@ impl LocalStore {
                 errors.push(json!({ "row": row_no, "field": "供应商", "message": format!("供应商库中不存在「{}」", sup_name) }));
                 continue;
             };
+            let sup_status: i64 = sr.try_get("status").unwrap_or(1);
+            if sup_status == 0 {
+                errors.push(json!({ "row": row_no, "field": "供应商", "message": format!("供应商「{}」已停用，不可导入合同", sup_name) }));
+                continue;
+            }
             let sup_id: String = sr.try_get("id").unwrap_or_default();
             let amt_str = cell(idx_amt);
             let Some(amt) = cms_calc::calc_num(&amt_str) else {

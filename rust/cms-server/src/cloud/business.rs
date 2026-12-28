@@ -80,6 +80,14 @@ async fn assert_member(state: &AppState, user_id: &str, is_super: bool, pid: &st
     assert_project_member(pool, &user, pid, rid).await
 }
 
+async fn get_supplier_share_scope(pool: &sqlx::PgPool, rid: Option<String>) -> Result<String, ApiError> {
+    let val: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SysParam" WHERE key='supplier.share.scope'"#)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询供应商共享范围失败: {}", e), rid))?;
+    Ok(val.unwrap_or_else(|| "GLOBAL".into()))
+}
+
 pub async fn list_suppliers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -92,15 +100,10 @@ pub async fn list_suppliers(
     }
     let pid = require_pid(&headers, &query, rid.clone())?;
     assert_member(&state, &user.user_id, user.is_super_admin, &pid, rid.clone()).await?;
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let (page, page_size, skip) = crate::cloud::schema::paginate(&query);
 
-    let scope: String = sqlx::query_scalar(r#"SELECT value FROM "SysParam" WHERE key='supplier.share.scope'"#)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "GLOBAL".into());
+    let scope = get_supplier_share_scope(pool, rid.clone()).await?;
 
     let mut cq: QueryBuilder<Postgres> = QueryBuilder::new(r#"SELECT COUNT(*)::bigint FROM "Supplier" WHERE 1=1"#);
     let mut lq: QueryBuilder<Postgres> = QueryBuilder::new(r#"SELECT * FROM "Supplier" WHERE 1=1"#);
@@ -118,18 +121,20 @@ pub async fn list_suppliers(
             qb.push(")");
         }
         if let Some(st) = query.get("status").filter(|s| !s.is_empty()) {
-            if let Ok(n) = st.parse::<i32>() {
-                qb.push(" AND status = ");
-                qb.push_bind(n);
-            }
+            let n = st.parse::<i32>()
+                .map_err(|_| err(StatusCode::BAD_REQUEST, 1001, "status 参数必须为整数", rid.clone()))?;
+            qb.push(" AND status = ");
+            qb.push_bind(n);
         }
     }
-    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询供应商总数失败: {}", e), rid.clone()))?;
     lq.push(r#" ORDER BY "createdAt" DESC, id DESC LIMIT "#);
     lq.push_bind(page_size);
     lq.push(" OFFSET ");
     lq.push_bind(skip);
-    let rows = lq.build().fetch_all(pool).await.unwrap_or_default();
+    let rows = lq.build().fetch_all(pool).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询供应商列表失败: {}", e), rid.clone()))?;
     let list: Vec<Value> = rows.iter().map(supplier_to_json).collect();
     Ok(envelope(StatusCode::OK, json!({ "list": list, "total": total, "page": page, "pageSize": page_size }), rid))
 }
@@ -144,7 +149,7 @@ pub async fn get_supplier(
     if !user.has_permission("supplier:view") {
         return Err(err(StatusCode::FORBIDDEN, 1403, "无权限：supplier:view", rid));
     }
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let row = sqlx::query(r#"SELECT * FROM "Supplier" WHERE id=$1"#)
         .bind(&id)
         .fetch_optional(pool)
@@ -153,15 +158,11 @@ pub async fn get_supplier(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, 1404, "供应商不存在", rid.clone()))?;
     // 项目级供应商隔离：当 supplier.share.scope=PROJECT 且非超管时，仅允许查看本项目或全局共享（projectId 为空）供应商
     if !user.is_super_admin {
-        let scope: String = sqlx::query_scalar(r#"SELECT value FROM "SysParam" WHERE key='supplier.share.scope'"#)
-            .fetch_optional(pool).await.ok().flatten().unwrap_or_else(|| "GLOBAL".into());
+        let scope = get_supplier_share_scope(pool, rid.clone()).await?;
         if scope == "PROJECT" {
             let owner_pid: Option<String> = row.try_get("projectId").ok().flatten();
             if let Some(op) = owner_pid.filter(|s| !s.trim().is_empty()) {
-                let ctx_pid = headers.get("x-project-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
-                if ctx_pid != Some(op.as_str()) {
-                    assert_member(&state, &user.user_id, false, &op, rid.clone()).await?;
-                }
+                assert_member(&state, &user.user_id, false, &op, rid.clone()).await?;
             }
         }
     }
@@ -181,7 +182,7 @@ pub async fn create_supplier(
     let empty_q = HashMap::new();
     let _pid_ctx = require_pid(&headers, &empty_q, rid.clone())?;
     assert_member(&state, &user.user_id, user.is_super_admin, &_pid_ctx, rid.clone()).await?;
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if name.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, 1001, "供应商名称不能为空", rid));
@@ -190,30 +191,34 @@ pub async fn create_supplier(
         .bind(&name)
         .fetch_one(pool)
         .await
-        .unwrap_or(false);
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("检查供应商名称失败: {}", e), rid.clone()))?;
     if exists {
         return Err(err(StatusCode::BAD_REQUEST, 1001, "供应商名称已存在（系统内唯一）", rid));
     }
-    let scope: String = sqlx::query_scalar(r#"SELECT value FROM "SysParam" WHERE key='supplier.share.scope'"#)
-        .fetch_optional(pool).await.ok().flatten().unwrap_or_else(|| "GLOBAL".into());
-    let pid = headers.get("x-project-id").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    let owner_pid = if scope == "PROJECT" { pid } else { None };
+    let scope = get_supplier_share_scope(pool, rid.clone()).await?;
+    let owner_pid = if scope == "PROJECT" { Some(_pid_ctx) } else { None };
 
     let id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().naive_utc();
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).map(|x| x.to_string());
     let status = body.get("status").and_then(|v| v.as_i64()).map(|v| v as i32).or(Some(1));
     sqlx::query(
-        r#"INSERT INTO "Supplier" (id, name, "legalPerson", "contactName", "contactPhone", "contactEmail", address, remark, status, "projectId", "createdAt", "updatedAt")
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)"#,
+        r#"INSERT INTO "Supplier" (id, name, "legalPerson", "legalPhone", "contactName", "contactPhone", "contactEmail", "contractAuthPerson", "contractAuthPhone", "contractAuthIdNo", address, "bankName", "bankAccount", remark, status, "projectId", "createdAt", "updatedAt")
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17)"#,
     )
     .bind(&id)
     .bind(&name)
     .bind(s("legalPerson"))
+    .bind(s("legalPhone"))
     .bind(s("contactName"))
     .bind(s("contactPhone"))
     .bind(s("contactEmail"))
+    .bind(s("contractAuthPerson"))
+    .bind(s("contractAuthPhone"))
+    .bind(s("contractAuthIdNo"))
     .bind(s("address"))
+    .bind(s("bankName"))
+    .bind(s("bankAccount"))
     .bind(s("remark"))
     .bind(status)
     .bind(owner_pid)
@@ -222,7 +227,11 @@ pub async fn create_supplier(
     .await
     .map_err(|e| err(StatusCode::BAD_REQUEST, 1001, format!("创建供应商失败: {}", e), rid.clone()))?;
 
-    let row = sqlx::query(r#"SELECT * FROM "Supplier" WHERE id=$1"#).bind(&id).fetch_one(pool).await.unwrap();
+    let row = sqlx::query(r#"SELECT * FROM "Supplier" WHERE id=$1"#)
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询新建供应商失败: {}", e), rid.clone()))?;
     Ok(envelope(StatusCode::CREATED, supplier_to_json(&row), rid))
 }
 
@@ -233,7 +242,7 @@ pub async fn list_import_tasks(
 ) -> Result<Response, ApiError> {
     let rid = request_id_from_headers(&headers);
     let user = authenticate(state.pool.as_ref(), state.jwt_secret.as_deref(), &headers, &Method::GET).await?;
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let (page, page_size, skip) = crate::cloud::schema::paginate(&query);
 
     let mut cq: QueryBuilder<Postgres> = QueryBuilder::new(r#"SELECT COUNT(*)::bigint FROM "ImportTask" WHERE 1=1"#);
@@ -253,12 +262,14 @@ pub async fn list_import_tasks(
             qb.push_bind(st.clone());
         }
     }
-    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询导入任务总数失败: {}", e), rid.clone()))?;
     lq.push(r#" ORDER BY "createdAt" DESC LIMIT "#);
     lq.push_bind(page_size);
     lq.push(" OFFSET ");
     lq.push_bind(skip);
-    let rows = lq.build().fetch_all(pool).await.unwrap_or_default();
+    let rows = lq.build().fetch_all(pool).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询导入任务列表失败: {}", e), rid.clone()))?;
     let list: Vec<Value> = rows.iter().map(import_worker::row_to_task).collect();
     Ok(envelope(StatusCode::OK, json!({ "list": list, "total": total, "page": page, "pageSize": page_size }), rid))
 }
@@ -270,7 +281,7 @@ pub async fn get_import_task(
 ) -> Result<Response, ApiError> {
     let rid = request_id_from_headers(&headers);
     let user = authenticate(state.pool.as_ref(), state.jwt_secret.as_deref(), &headers, &Method::GET).await?;
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let row = sqlx::query(r#"SELECT * FROM "ImportTask" WHERE id=$1"#)
         .bind(&id)
         .fetch_optional(pool)
@@ -298,20 +309,24 @@ pub async fn list_dict_types(
     if !(user.has_permission("dict:view") || user.has_permission("system:config")) {
         return Err(err(StatusCode::FORBIDDEN, 1403, "无权限：dict:view", rid));
     }
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let (page, page_size, skip) = crate::cloud::schema::paginate(&query);
     let kw = query.get("keyword").filter(|s| !s.is_empty());
     let total: i64 = if let Some(k) = kw {
-        sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "DictType" WHERE code ILIKE $1 OR name ILIKE $1"#).bind(format!("%{}%", k)).fetch_one(pool).await.unwrap_or(0)
+        sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "DictType" WHERE code ILIKE $1 OR name ILIKE $1"#).bind(format!("%{}%", k)).fetch_one(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典类型总数失败: {}", e), rid.clone()))?
     } else {
-        sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "DictType""#).fetch_one(pool).await.unwrap_or(0)
+        sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "DictType""#).fetch_one(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典类型总数失败: {}", e), rid.clone()))?
     };
     let rows = if let Some(k) = kw {
         sqlx::query(r#"SELECT *, (SELECT COUNT(*) FROM "DictItem" di WHERE di."typeCode" = t.code)::int AS "itemCount" FROM "DictType" t WHERE code ILIKE $1 OR name ILIKE $1 ORDER BY sort ASC, "createdAt" ASC LIMIT $2 OFFSET $3"#)
-            .bind(format!("%{}%", k)).bind(page_size).bind(skip).fetch_all(pool).await.unwrap_or_default()
+            .bind(format!("%{}%", k)).bind(page_size).bind(skip).fetch_all(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典类型列表失败: {}", e), rid.clone()))?
     } else {
         sqlx::query(r#"SELECT *, (SELECT COUNT(*) FROM "DictItem" di WHERE di."typeCode" = t.code)::int AS "itemCount" FROM "DictType" t ORDER BY sort ASC, "createdAt" ASC LIMIT $1 OFFSET $2"#)
-            .bind(page_size).bind(skip).fetch_all(pool).await.unwrap_or_default()
+            .bind(page_size).bind(skip).fetch_all(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典类型列表失败: {}", e), rid.clone()))?
     };
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
@@ -339,15 +354,25 @@ pub async fn list_dict_items(
     if !(user.has_permission("dict:view") || user.has_permission("system:config")) {
         return Err(err(StatusCode::FORBIDDEN, 1403, "无权限：dict:view", rid));
     }
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let (page, page_size, skip) = crate::cloud::schema::paginate(&query);
     let tc = query.get("typeCode").filter(|s| !s.is_empty());
-    let rows = if let Some(t) = tc {
-        sqlx::query(r#"SELECT * FROM "DictItem" WHERE "typeCode"=$1 ORDER BY "sortOrder" ASC, "createdAt" ASC LIMIT $2 OFFSET $3"#)
-            .bind(t).bind(page_size).bind(skip).fetch_all(pool).await.unwrap_or_default()
+    let (total, rows) = if let Some(t) = tc {
+        let total: i64 = sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "DictItem" WHERE "typeCode"=$1"#)
+            .bind(t).fetch_one(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典项总数失败: {}", e), rid.clone()))?;
+        let rows = sqlx::query(r#"SELECT * FROM "DictItem" WHERE "typeCode"=$1 ORDER BY "sortOrder" ASC, "createdAt" ASC LIMIT $2 OFFSET $3"#)
+            .bind(t).bind(page_size).bind(skip).fetch_all(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典项列表失败: {}", e), rid.clone()))?;
+        (total, rows)
     } else {
-        sqlx::query(r#"SELECT * FROM "DictItem" ORDER BY "sortOrder" ASC, "createdAt" ASC LIMIT $1 OFFSET $2"#)
-            .bind(page_size).bind(skip).fetch_all(pool).await.unwrap_or_default()
+        let total: i64 = sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "DictItem""#)
+            .fetch_one(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典项总数失败: {}", e), rid.clone()))?;
+        let rows = sqlx::query(r#"SELECT * FROM "DictItem" ORDER BY "sortOrder" ASC, "createdAt" ASC LIMIT $1 OFFSET $2"#)
+            .bind(page_size).bind(skip).fetch_all(pool).await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询字典项列表失败: {}", e), rid.clone()))?;
+        (total, rows)
     };
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
@@ -362,7 +387,7 @@ pub async fn list_dict_items(
         "createdAt": ts(r.try_get("createdAt").ok()),
         "updatedAt": ts(r.try_get("updatedAt").ok()),
     })).collect();
-    Ok(envelope(StatusCode::OK, json!({ "list": list, "total": list.len(), "page": page, "pageSize": page_size }), rid))
+    Ok(envelope(StatusCode::OK, json!({ "list": list, "total": total, "page": page, "pageSize": page_size }), rid))
 }
 
 pub async fn list_contracts_cloud(
@@ -375,7 +400,7 @@ pub async fn list_contracts_cloud(
     if !user.has_permission("contract:view") {
         return Err(err(StatusCode::FORBIDDEN, 1403, "无权限：contract:view", rid));
     }
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let pid = project_id_from_req(&headers, &query);
     if let Some(p) = &pid {
         assert_member(&state, &user.user_id, user.is_super_admin, p, rid.clone()).await?;
@@ -410,12 +435,14 @@ pub async fn list_contracts_cloud(
             qb.push_bind(st.clone());
         }
     }
-    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = cq.build_query_scalar::<i64>().fetch_one(pool).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询合同总数失败: {}", e), rid.clone()))?;
     lq.push(r#" ORDER BY c."createdAt" DESC, c.id DESC LIMIT "#);
     lq.push_bind(page_size);
     lq.push(" OFFSET ");
     lq.push_bind(skip);
-    let rows = lq.build().fetch_all(pool).await.unwrap_or_default();
+    let rows = lq.build().fetch_all(pool).await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, 1500, format!("查询合同列表失败: {}", e), rid.clone()))?;
     let list: Vec<Value> = rows.iter().map(|r| json!({
         "id": r.get::<String, _>("id"),
         "projectId": r.get::<String, _>("projectId"),
@@ -448,7 +475,7 @@ pub async fn get_contract_cloud(
     if !user.has_permission("contract:view") {
         return Err(err(StatusCode::FORBIDDEN, 1403, "无权限：contract:view", rid));
     }
-    let pool = state.pool.as_ref().unwrap();
+    let pool = state.pool.as_ref().ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, 1503, "数据库未初始化", rid.clone()))?;
     let row = sqlx::query(r#"SELECT id, "projectId", code, name, "amount"::float8 AS amount, status, "createdAt", "updatedAt" FROM "Contract" WHERE id=$1"#)
         .bind(&id)
         .fetch_optional(pool)

@@ -34,7 +34,7 @@ struct ClientInner {
     pub config: CmsConfig,
     pub http: reqwest::Client,
     pub token: Mutex<Option<String>>,
-    pub scope_cache: Mutex<Option<(String, UserScope)>>,
+    pub scope_cache: Mutex<Option<(String, UserScope, std::time::Instant)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +193,12 @@ impl CmsClient {
             let text = res.text().await.map_err(|e| CmsApiError { code: 1500, message: e.to_string() })?;
             let env: Value = serde_json::from_str(&text).map_err(|_| CmsApiError { code: st as i32, message: format!("非 JSON 响应：{}", text.chars().take(200).collect::<String>()) })?;
             let code = env.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            if code == 1401 && attempt == 1 {
+                let mut g = self.inner.token.lock().await;
+                *g = None;
+                drop(g);
+                continue;
+            }
             if code != 0 {
                 let msg = env.get("message").and_then(|m| m.as_str()).unwrap_or("请求失败").to_string();
                 return Err(CmsApiError { code: code as i32, message: msg });
@@ -206,9 +212,10 @@ impl CmsClient {
     }
 
     pub async fn scope(&self, tool: &str) -> Result<UserScope, CmsApiError> {
+        const SCOPE_CACHE_TTL: Duration = Duration::from_secs(60);
         let token = self.ensure_token(tool).await?;
-        if let Some((cached_tok, scope)) = self.inner.scope_cache.lock().await.as_ref() {
-            if cached_tok == &token {
+        if let Some((cached_tok, scope, fetched_at)) = self.inner.scope_cache.lock().await.as_ref() {
+            if cached_tok == &token && fetched_at.elapsed() < SCOPE_CACHE_TTL {
                 return Ok(scope.clone());
             }
         }
@@ -219,7 +226,7 @@ impl CmsClient {
                 arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
             }).unwrap_or_default(),
         };
-        *self.inner.scope_cache.lock().await = Some((token, scope.clone()));
+        *self.inner.scope_cache.lock().await = Some((token, scope.clone(), std::time::Instant::now()));
         Ok(scope)
     }
 
@@ -286,21 +293,31 @@ impl CmsClient {
             let filename = header_filename.unwrap_or_else(|| filename_hint.to_string());
             tokio::fs::create_dir_all(&self.inner.config.export_dir).await.map_err(|e| CmsApiError { code: 1500, message: format!("创建导出目录失败：{}", e) })?;
             let target = unique_path(&self.inner.config.export_dir, &filename).await;
-            let tmp_target = target.with_extension("part");
+            let tmp_target = std::path::PathBuf::from(format!("{}.part", target.to_string_lossy()));
 
             let mut file = tokio::fs::File::create(&tmp_target).await.map_err(|e| CmsApiError { code: 1500, message: format!("写入临时文件失败：{}", e) })?;
             let mut stream = res.bytes_stream();
             let mut total = 0u64;
             use futures_util::StreamExt;
-            while let Some(chunk) = stream.next().await {
-                let c = chunk.map_err(|e| CmsApiError { code: 1500, message: format!("读取下载流失败：{}", e) })?;
-                file.write_all(&c).await.map_err(|e| CmsApiError { code: 1500, message: format!("写盘失败：{}", e) })?;
-                total += c.len() as u64;
-            }
-            file.flush().await.map_err(|e| CmsApiError { code: 1500, message: format!("flush 失败：{}", e) })?;
+            let write_res: Result<(), CmsApiError> = async {
+                while let Some(chunk) = stream.next().await {
+                    let c = chunk.map_err(|e| CmsApiError { code: 1500, message: format!("读取下载流失败：{}", e) })?;
+                    file.write_all(&c).await.map_err(|e| CmsApiError { code: 1500, message: format!("写盘失败：{}", e) })?;
+                    total += c.len() as u64;
+                }
+                file.flush().await.map_err(|e| CmsApiError { code: 1500, message: format!("flush 失败：{}", e) })?;
+                Ok(())
+            }.await;
             drop(file);
+            if let Err(e) = write_res {
+                let _ = tokio::fs::remove_file(&tmp_target).await;
+                return Err(e);
+            }
             let _ = tokio::fs::remove_file(&target).await;
-            tokio::fs::rename(&tmp_target, &target).await.map_err(|e| CmsApiError { code: 1500, message: format!("落盘改名失败：{}", e) })?;
+            if let Err(e) = tokio::fs::rename(&tmp_target, &target).await {
+                let _ = tokio::fs::remove_file(&tmp_target).await;
+                return Err(CmsApiError { code: 1500, message: format!("落盘改名失败：{}", e) });
+            }
             return Ok(json!({
                 "filePath": target.to_string_lossy(),
                 "bytes": total,
@@ -363,8 +380,26 @@ impl CmsClient {
 }
 
 fn urlencoding(s: &str) -> String {
-    let url = url::Url::parse(&format!("http://localhost/{}", s)).unwrap();
-    url.path().trim_start_matches('/').to_string()
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::urlencoding;
+
+    #[test]
+    fn urlencoding_handles_reserved_and_utf8_safely() {
+        assert_eq!(urlencoding("a/b?c=1#frag"), "a%2Fb%3Fc%3D1%23frag");
+        assert_eq!(urlencoding("项目 类型"), "%E9%A1%B9%E7%9B%AE%20%E7%B1%BB%E5%9E%8B");
+    }
 }
 
 fn pick_filename_from_disposition(cd: &str) -> Option<String> {
@@ -411,7 +446,12 @@ fn percent_decode_str(s: &str) -> Result<String, ()> {
 
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control()).collect();
-    if cleaned.trim().is_empty() { "download".into() } else { cleaned.trim().to_string() }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 async fn unique_path(dir: &Path, filename: &str) -> PathBuf {

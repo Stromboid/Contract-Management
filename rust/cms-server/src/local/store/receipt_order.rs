@@ -602,19 +602,23 @@ impl LocalStore {
         .map_err(db_err)?;
 
         let rows = if !ledger_ids.is_empty() {
-            let mut q = QueryBuilder::<Sqlite>::new(
-                "SELECT id, COALESCE(code, contract_code) AS code, name, type_code, supplier_id FROM contracts WHERE deleted = 0 AND project_id = ",
-            );
-            q.push_bind(project_id.to_string());
-            q.push(" AND id IN (");
-            for (i, cid) in ledger_ids.iter().enumerate() {
-                if i > 0 {
-                    q.push(", ");
+            let mut out = Vec::new();
+            for chunk in ledger_ids.chunks(500) {
+                let mut q = QueryBuilder::<Sqlite>::new(
+                    "SELECT id, COALESCE(code, contract_code) AS code, name, type_code, supplier_id FROM contracts WHERE deleted = 0 AND project_id = ",
+                );
+                q.push_bind(project_id.to_string());
+                q.push(" AND id IN (");
+                for (i, cid) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        q.push(", ");
+                    }
+                    q.push_bind(cid.clone());
                 }
-                q.push_bind(cid.clone());
+                q.push(") ORDER BY created_at DESC, id DESC");
+                out.extend(q.build().fetch_all(&self.pool).await.map_err(db_err)?);
             }
-            q.push(") ORDER BY created_at DESC, id DESC");
-            q.build().fetch_all(&self.pool).await.map_err(db_err)?
+            out
         } else {
             sqlx::query(
                 "SELECT id, COALESCE(code, contract_code) AS code, name, type_code, supplier_id FROM contracts WHERE deleted = 0 AND project_id = ? AND type_code IN ('LEASE_EXEC', 'LEASE') ORDER BY created_at DESC, id DESC",
@@ -812,6 +816,69 @@ impl LocalStore {
         Ok(())
     }
 
+    async fn assert_receipt_parties_in_project(
+        &self,
+        supply_type: &str,
+        supply_unit_id: Option<&str>,
+        receiving_unit_type: Option<&str>,
+        receiving_unit_id: Option<&str>,
+        project_id: &str,
+    ) -> DomainResult<()> {
+        let scope = self.supplier_share_scope().await;
+        for (party_type, party_id, label) in [
+            (Some(supply_type), supply_unit_id, "供应单位"),
+            (receiving_unit_type, receiving_unit_id, "领用单位"),
+        ] {
+            let Some(pid_val) = party_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match party_type {
+                Some("SUBCONTRACTOR") => {
+                    let row: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT project_id FROM subcontractors WHERE id = ? AND deleted = 0",
+                    )
+                    .bind(pid_val)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db_err)?;
+                    let Some(owner) = row else {
+                        return Err(DomainError::BadRequest(format!("{}不存在", label)));
+                    };
+                    let ok = if scope == "PROJECT" {
+                        owner.as_deref() == Some(project_id)
+                    } else {
+                        owner.is_none() || owner.as_deref() == Some(project_id)
+                    };
+                    if !ok {
+                        return Err(DomainError::Forbidden(format!("{}不属于当前项目", label)));
+                    }
+                }
+                Some("OTHER_PROJECT") => {
+                    let row: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT project_id FROM other_projects WHERE id = ? AND deleted = 0",
+                    )
+                    .bind(pid_val)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db_err)?;
+                    let Some(owner) = row else {
+                        return Err(DomainError::BadRequest(format!("{}不存在", label)));
+                    };
+                    let ok = if scope == "PROJECT" {
+                        owner.as_deref() == Some(project_id)
+                    } else {
+                        owner.is_none() || owner.as_deref() == Some(project_id)
+                    };
+                    if !ok {
+                        return Err(DomainError::Forbidden(format!("{}不属于当前项目", label)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_receipt_order(
         &self,
         data: &Value,
@@ -843,6 +910,14 @@ impl LocalStore {
         self.assert_receipt_contract_in_project(material_contract_id.as_deref(), project_id, "物资合同").await?;
         self.assert_receipt_contract_in_project(subcontract_id.as_deref(), project_id, "分包合同").await?;
         self.assert_receipt_contract_in_project(supply_subcontract_id.as_deref(), project_id, "供应分包合同").await?;
+        self.assert_receipt_parties_in_project(
+            &supply_type,
+            supply_unit_id.as_deref(),
+            opt_str(data, "receivingUnitType").as_deref(),
+            receiving_unit_id.as_deref(),
+            project_id,
+        )
+        .await?;
         Self::validate_receipt_dynamic(data)?;
 
         let order_no = match opt_str(data, "orderNo").filter(|s| !s.is_empty()) {
@@ -978,7 +1053,7 @@ impl LocalStore {
         tx.commit().await.map_err(db_err)?;
 
         self.sync_asset_ledger_for_receipt(&id).await?;
-        let _ = self.push_receipt_to_daily_report(&id).await;
+        self.push_receipt_to_daily_report(&id).await?;
 
         self.get_receipt_order(&id, Some(project_id))
             .await?
@@ -1034,6 +1109,32 @@ impl LocalStore {
         } else {
             before.supply_subcontract_id.clone()
         };
+        let check_supply_type = opt_str(data, "supplierType")
+            .or_else(|| before.supplier_type.clone())
+            .unwrap_or_else(|| "SUPPLIER".into());
+        let check_supply_id = if data.get("supplyUnitId").is_some() || data.get("supplierId").is_some() {
+            opt_str(data, "supplyUnitId").or_else(|| opt_str(data, "supplierId")).filter(|s| !s.is_empty())
+        } else {
+            before.supply_unit_id.clone()
+        };
+        let check_recv_type = if data.get("receivingUnitType").is_some() {
+            opt_str(data, "receivingUnitType")
+        } else {
+            before.receiving_unit_type.clone()
+        };
+        let check_recv_id = if data.get("receivingUnitId").is_some() {
+            opt_str(data, "receivingUnitId").filter(|s| !s.is_empty())
+        } else {
+            before.receiving_unit_id.clone()
+        };
+        self.assert_receipt_parties_in_project(
+            &check_supply_type,
+            check_supply_id.as_deref(),
+            check_recv_type.as_deref(),
+            check_recv_id.as_deref(),
+            project_id,
+        )
+        .await?;
 
         let order_date = if data.get("orderDate").is_some() {
             normalize_date_str(data.get("orderDate"))
@@ -1144,7 +1245,7 @@ impl LocalStore {
                 material_contract_id = ?, material_contract_no = ?, settlement_id = ?,
                 status = 'SAVED', scan_url = ?, scan_file_name = ?, pushed_at = ?, remark = ?,
                 version = version + 1, synced = 0, updated_at = ?
-             WHERE id = ? AND version = ?",
+             WHERE id = ? AND project_id = ? AND version = ? AND deleted = 0",
         )
         .bind(&supplier_id)
         .bind(pick("supplierName", before.supplier_name))
@@ -1170,6 +1271,7 @@ impl LocalStore {
         .bind(pick("remark", before.remark))
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .bind(before.version)
         .execute(&mut *tx)
         .await
@@ -1230,13 +1332,13 @@ impl LocalStore {
         tx.commit().await.map_err(db_err)?;
 
         self.sync_asset_ledger_for_receipt(id).await?;
-        let _ = self.push_receipt_to_daily_report(id).await;
+        self.push_receipt_to_daily_report(id).await?;
         if let Some(ref cid) = before.material_contract_id {
-            let _ = self.b2_sync_ledger_by_contract(cid).await;
+            self.b2_sync_ledger_by_contract(cid).await?;
         }
         if let Some(ref cid) = material_contract_id {
             if before.material_contract_id.as_deref() != Some(cid.as_str()) {
-                let _ = self.b2_sync_ledger_by_contract(cid).await;
+                self.b2_sync_ledger_by_contract(cid).await?;
             }
         }
 
@@ -1280,14 +1382,18 @@ impl LocalStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE receipt_orders SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
+        let res = sqlx::query(
+            "UPDATE receipt_orders SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND project_id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
+        .bind(project_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("收领单不存在".into()));
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(true)
     }
@@ -1297,15 +1403,17 @@ impl LocalStore {
             return Ok(());
         };
         let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         if order.is_asset_flag.as_deref() == Some("N") {
             sqlx::query(
                 "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE receipt_order_id = ? AND deleted = 0",
             )
             .bind(now)
             .bind(order_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
             return Ok(());
         }
         let details = order.details.unwrap_or_default();
@@ -1316,7 +1424,7 @@ impl LocalStore {
                 "SELECT name, spec, unit, category_level1, category_level2, is_asset FROM material_bases WHERE id = ? AND deleted = 0",
             )
             .bind(mid)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
             let Some(mb) = mb else { continue };
@@ -1409,7 +1517,7 @@ impl LocalStore {
             .bind(&d.id)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         }
@@ -1420,26 +1528,40 @@ impl LocalStore {
             )
             .bind(now)
             .bind(order_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         } else {
-            let mut q = QueryBuilder::<Sqlite>::new(
-                "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ",
-            );
-            q.push_bind(now);
-            q.push(" WHERE receipt_order_id = ");
-            q.push_bind(order_id.to_string());
-            q.push(" AND deleted = 0 AND receipt_detail_id NOT IN (");
-            for (i, kid) in keep_ids.iter().enumerate() {
-                if i > 0 {
-                    q.push(", ");
+            let keep_set: HashSet<&str> = keep_ids.iter().map(|s| s.as_str()).collect();
+            let existing: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT id, receipt_detail_id FROM asset_ledgers WHERE receipt_order_id = ? AND deleted = 0",
+            )
+            .bind(order_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let to_delete: Vec<String> = existing
+                .into_iter()
+                .filter(|(_, rd)| !rd.as_deref().is_some_and(|id| keep_set.contains(id)))
+                .map(|(id, _)| id)
+                .collect();
+            for chunk in to_delete.chunks(500) {
+                let mut q = QueryBuilder::<Sqlite>::new(
+                    "UPDATE asset_ledgers SET deleted = 1, version = version + 1, synced = 0, updated_at = ",
+                );
+                q.push_bind(now);
+                q.push(" WHERE id IN (");
+                for (i, lid) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        q.push(", ");
+                    }
+                    q.push_bind(lid.clone());
                 }
-                q.push_bind(kid.clone());
+                q.push(")");
+                q.build().execute(&mut *tx).await.map_err(db_err)?;
             }
-            q.push(")");
-            q.build().execute(&self.pool).await.map_err(db_err)?;
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

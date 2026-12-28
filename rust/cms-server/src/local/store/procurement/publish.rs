@@ -198,63 +198,80 @@ impl LocalStore {
         }
 
         let now = now_ms();
-        match stage_key {
-            "FRAMEWORK_EXPLAIN" => {
-                let _ = sqlx::query("UPDATE framework_explanations SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
-                    .bind(now).bind(now).bind(task_id).execute(&self.pool).await;
-            }
-            "PRE_MEETING" => {
-                let _ = sqlx::query("UPDATE pre_meeting_minutes SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
-                    .bind(now).bind(now).bind(task_id).execute(&self.pool).await;
-            }
-            "NOTICE" => {
-                let _ = sqlx::query("UPDATE procurement_notices SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
-                    .bind(now).bind(now).bind(task_id).execute(&self.pool).await;
-            }
-            "DOCUMENT" => {
-                let _ = sqlx::query("UPDATE procurement_documents SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
-                    .bind(now).bind(now).bind(task_id).execute(&self.pool).await;
-            }
-            "RESULT_REPORT" => {
-                let _ = sqlx::query("UPDATE procurement_result_reports SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
-                    .bind(now).bind(now).bind(task_id).execute(&self.pool).await;
-            }
-            "PRICE_COMPARE" => {
-                let _ = sqlx::query("UPDATE procurement_price_compares SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
-                    .bind(now).bind(now).bind(task_id).execute(&self.pool).await;
-            }
-            _ => {}
-        }
-
         task.pre_meeting_required = pre_meeting_required;
         let next_stage = (cur_idx + 1) as i64;
-        let next_status = if next_stage >= chain.len() as i64 {
-            let existing_cnt: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM contracts WHERE task_id = ? AND deleted = 0",
-            )
-            .bind(task_id)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap_or(0);
-            if existing_cnt == 0 {
-                self.auto_create_draft_contracts_for_task(&task).await?;
-            }
+        let is_final_stage = next_stage >= chain.len() as i64;
+        let next_status = if is_final_stage {
             "CONTRACT_EDITING"
         } else {
             chain[next_stage as usize].2
         };
 
-        sqlx::query(
-            "UPDATE procurement_tasks SET stage = ?, status = ?, pre_meeting_required = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let framework_fe = if is_final_stage && task.task_type == "FRAMEWORK" {
+            Some(self.get_framework_explanation(&task.id).await?)
+        } else {
+            None
+        };
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        match stage_key {
+            "FRAMEWORK_EXPLAIN" => {
+                sqlx::query("UPDATE framework_explanations SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
+                    .bind(now).bind(now).bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+            }
+            "PRE_MEETING" => {
+                sqlx::query("UPDATE pre_meeting_minutes SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
+                    .bind(now).bind(now).bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+            }
+            "NOTICE" => {
+                sqlx::query("UPDATE procurement_notices SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
+                    .bind(now).bind(now).bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+            }
+            "DOCUMENT" => {
+                sqlx::query("UPDATE procurement_documents SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
+                    .bind(now).bind(now).bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+            }
+            "RESULT_REPORT" => {
+                sqlx::query("UPDATE procurement_result_reports SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
+                    .bind(now).bind(now).bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+            }
+            "PRICE_COMPARE" => {
+                sqlx::query("UPDATE procurement_price_compares SET published_at = COALESCE(published_at, ?), updated_at = ? WHERE task_id = ?")
+                    .bind(now).bind(now).bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+            }
+            _ => {}
+        }
+
+        let res = sqlx::query(
+            "UPDATE procurement_tasks SET stage = ?, status = ?, pre_meeting_required = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next_stage)
         .bind(next_status)
         .bind(if pre_meeting_required { 1_i64 } else { 0_i64 })
         .bind(now)
         .bind(task_id)
-        .execute(&self.pool)
+        .bind(task.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购任务状态已被他人修改，请刷新后重试".into()));
+        }
+
+        if is_final_stage {
+            let existing_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM contracts WHERE task_id = ? AND deleted = 0",
+            )
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if existing_cnt == 0 {
+                self.auto_create_draft_contracts_for_task_conn(&mut tx, &task, framework_fe.as_ref())
+                    .await?;
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
 
         if task.task_type == "FRAMEWORK" && stage_key == "PRICE_COMPARE" {
             let fe_rows: Option<String> = sqlx::query_scalar(
@@ -274,16 +291,21 @@ impl LocalStore {
         self.get_procurement_task_detail(task_id).await
     }
 
-    pub(super) async fn auto_create_draft_contracts_for_task(&self, task: &ProcurementTask) -> DomainResult<()> {
+    async fn auto_create_draft_contracts_for_task_conn(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        task: &ProcurementTask,
+        framework_fe: Option<&Value>,
+    ) -> DomainResult<()> {
         let mut units: Vec<(Option<String>, Option<String>, Option<f64>)> = Vec::new();
         if task.task_type == "SINGLE" {
             let rows = sqlx::query(
                 "SELECT * FROM procurement_bidders WHERE task_id = ? AND status = 'WON' AND deleted = 0 ORDER BY seq ASC",
             )
             .bind(&task.id)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
-            .unwrap_or_default();
+            .map_err(db_err)?;
             for r in rows {
                 let b = row_to_bidder(&r);
                 let amt = b.final_pre_tax_total.or_else(|| {
@@ -296,14 +318,15 @@ impl LocalStore {
                 units.push((Some(b.bidder_name), b.supplier_id, amt));
             }
         } else if task.task_type == "FRAMEWORK" {
-            let fe = self.get_framework_explanation(&task.id).await?;
-            let fe_data = fe.get("data").unwrap_or(&fe);
-            if let Some(arr) = fe_data.get("referenceSuppliers").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let sname = opt_str(item, &["supplier", "name"]);
-                    let amt = num_from_val(item.get("amount"));
-                    if sname.is_some() {
-                        units.push((sname, None, amt));
+            if let Some(fe) = framework_fe {
+                let fe_data = fe.get("data").unwrap_or(fe);
+                if let Some(arr) = fe_data.get("referenceSuppliers").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let sname = opt_str(item, &["supplier", "name"]);
+                        let amt = num_from_val(item.get("amount"));
+                        if sname.is_some() {
+                            units.push((sname, None, amt));
+                        }
                     }
                 }
             }
@@ -330,9 +353,9 @@ impl LocalStore {
             "SELECT id, name FROM contract_templates WHERE status = 1 AND deleted = 0 AND name LIKE ? ORDER BY created_at ASC",
         )
         .bind(format!("%{}%", type_name))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default();
+        .map_err(db_err)?;
         let want_exec = type_code.ends_with("_EXEC");
         let mut template_id: Option<String> = tpl_rows
             .iter()
@@ -347,10 +370,9 @@ impl LocalStore {
                 "SELECT id FROM contract_templates WHERE category_code = ? AND status = 1 AND deleted = 0 ORDER BY version DESC LIMIT 1",
             )
             .bind(type_code)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
-            .ok()
-            .flatten();
+            .map_err(db_err)?;
         }
         let is_framework = if task.task_type == "FRAMEWORK" { "Y" } else { "N" };
         let form_data = serde_json::to_string(&json!({
@@ -363,9 +385,9 @@ impl LocalStore {
             "SELECT material_base_id, unit, qty, plan_price, sort_order FROM procurement_total_items WHERE task_id = ? AND deleted = 0 ORDER BY sort_order ASC",
         )
         .bind(&task.id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default();
+        .map_err(db_err)?;
 
         for (idx, (unit_name, sup_id, amt)) in units.into_iter().enumerate() {
             let cid = Uuid::new_v4().simple().to_string();
@@ -401,7 +423,7 @@ impl LocalStore {
             .bind(&task.acceptance_clause_id)
             .bind(now)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(db_err)?;
 
@@ -427,7 +449,7 @@ impl LocalStore {
                 .bind(sort_order)
                 .bind(now)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *conn)
                 .await
                 .map_err(db_err)?;
             }
@@ -436,12 +458,16 @@ impl LocalStore {
     }
 
     pub async fn sync_contract_status(&self, task_id: &str) -> DomainResult<Value> {
-        let _ = self
+        let task = self
             .get_procurement_task(task_id)
             .await?
             .ok_or_else(|| DomainError::NotFound("采购任务不存在".into()))?;
+        let chain = stage_chain(&task.task_type, task.pre_meeting_required)?;
+        if task.stage < chain.len() as i64 {
+            return self.get_procurement_task_detail(task_id).await;
+        }
         let contract_status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM contracts WHERE task_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 1",
+            "SELECT status FROM contracts WHERE task_id = ? AND deleted = 0 ORDER BY created_at ASC LIMIT 1",
         )
         .bind(task_id)
         .fetch_optional(&self.pool)
@@ -476,14 +502,17 @@ impl LocalStore {
             return Err(DomainError::BadRequest("任务已进入合同阶段，不可删除".into()));
         }
         let now = now_ms();
-        sqlx::query(
-            "UPDATE procurement_tasks SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE procurement_tasks SET deleted = 1, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND deleted = 0",
         )
         .bind(now)
         .bind(id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound("采购任务不存在".into()));
+        }
         Ok(true)
     }
 
@@ -521,36 +550,42 @@ impl LocalStore {
             "FRAMEWORK_EXPLAIN" => Some("framework_explanations"),
             _ => None,
         };
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         if let Some(tbl) = table {
             let exists: i64 = sqlx::query_scalar(&format!(
                 "SELECT COUNT(*) FROM {} WHERE task_id = ? AND deleted = 0",
                 tbl
             ))
             .bind(task_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
-            .unwrap_or(0);
+            .map_err(db_err)?;
             if exists == 0 {
                 return Err(DomainError::NotFound("该模块尚未填写内容".into()));
             }
             sqlx::query(&format!("DELETE FROM {} WHERE task_id = ?", tbl))
                 .bind(task_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
         let next_stage = pos as i64;
         let next_status = chain[pos].2;
-        sqlx::query(
-            "UPDATE procurement_tasks SET stage = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+        let res = sqlx::query(
+            "UPDATE procurement_tasks SET stage = ?, status = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ? AND version = ? AND deleted = 0",
         )
         .bind(next_stage)
         .bind(next_status)
         .bind(now_ms())
         .bind(task_id)
-        .execute(&self.pool)
+        .bind(task.version)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("采购任务已被他人修改，请刷新后重试".into()));
+        }
+        tx.commit().await.map_err(db_err)?;
 
         self.get_procurement_task_detail(task_id).await
     }

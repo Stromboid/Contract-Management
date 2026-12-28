@@ -299,25 +299,35 @@ impl LocalStore {
             .await
             .map_err(db_err)?;
 
-        let mut list = Vec::with_capacity(rows.len());
-        for r in rows {
-            let task = row_to_proc_task(&r);
-            let tid = task.id.clone();
-            let item_rows = sqlx::query(
-                "SELECT qty, plan_price FROM procurement_total_items WHERE task_id = ? AND deleted = 0",
-            )
-            .bind(&tid)
-            .fetch_all(&self.pool)
-            .await
-            .unwrap_or_default();
-            let mut total_yuan = 0.0_f64;
+        let tasks: Vec<_> = rows.iter().map(row_to_proc_task).collect();
+        let mut total_yuan_by_task: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        let task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+        for chunk in task_ids.chunks(500) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT task_id, qty, plan_price FROM procurement_total_items WHERE deleted = 0 AND task_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for tid in chunk {
+                sep.push_bind(tid);
+            }
+            sep.push_unseparated(")");
+            let item_rows = qb.build().fetch_all(&self.pool).await.unwrap_or_default();
             for ir in item_rows {
+                let tid: String = ir.try_get("task_id").unwrap_or_default();
                 let q: Option<f64> = ir.try_get("qty").ok().flatten();
                 let p: Option<f64> = ir.try_get("plan_price").ok().flatten();
                 if let (Some(qv), Some(pv)) = (q, p) {
-                    total_yuan += calc_mul_decimal(&qv.to_string(), &pv.to_string(), 2).unwrap_or(0.0);
+                    let add = calc_mul_decimal(&qv.to_string(), &pv.to_string(), 2).unwrap_or(0.0);
+                    *total_yuan_by_task.entry(tid).or_insert(0.0) += add;
                 }
             }
+        }
+
+        let mut list = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let tid = task.id.clone();
+            let total_yuan = total_yuan_by_task.get(&tid).copied().unwrap_or(0.0);
             let est_wan = calc_round2(Some(total_yuan / 10_000.0));
             let mod_val = match module.as_deref() {
                 Some("FRAMEWORK_EXPLANATION") => {
@@ -419,7 +429,7 @@ impl LocalStore {
             .map_err(db_err)?
             .ok_or_else(|| DomainError::BadRequest("所选条款不存在，请刷新后重试".into()))?;
         let actual_type: String = row.try_get("type").unwrap_or_default();
-        if actual_type != expected_type {
+        if !actual_type.eq_ignore_ascii_case(expected_type) {
             return Err(DomainError::BadRequest(format!(
                 "条款类型与所选槽位不匹配（{} 需要 {}，实际为 {}）",
                 slot_label, expected_type, actual_type
@@ -623,13 +633,13 @@ impl LocalStore {
         }
         let (tq, am, pm) = self.resolve_clause_snapshots(input, Some(&existing)).await?;
         let now = now_ms();
-        sqlx::query(
+        let res = sqlx::query(
             r#"UPDATE procurement_tasks SET
                 content = ?, purpose = ?, procurement_category = ?, pre_meeting_required = ?,
                 tech_quality = ?, acceptance_method = ?, payment_method = ?,
                 technical_clause_id = ?, quality_clause_id = ?, payment_clause_id = ?, acceptance_clause_id = ?,
                 version = version + 1, synced = 0, updated_at = ?
-               WHERE id = ?"#,
+               WHERE id = ? AND version = ? AND deleted = 0"#,
         )
         .bind(opt_str(input, &["content"]).unwrap_or(existing.content))
         .bind(if input.get("purpose").is_some() { opt_str(input, &["purpose"]) } else { Some(existing.purpose) })
@@ -644,9 +654,13 @@ impl LocalStore {
         .bind(if input.get("acceptanceClauseId").is_some() { opt_str(input, &["acceptanceClauseId"]) } else { existing.acceptance_clause_id })
         .bind(now)
         .bind(id)
+        .bind(existing.version)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::Conflict("数据已被他人修改，请刷新后重试".into()));
+        }
 
         self.get_procurement_task_detail(id).await
     }
