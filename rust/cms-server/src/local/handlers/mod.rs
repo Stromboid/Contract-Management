@@ -37,7 +37,10 @@ pub mod system;
 mod template;
 
 pub use ai::batch5_routes;
-pub use auth::{change_password, file_session, login, logout, profile};
+pub use auth::{
+    auto_login, change_password, file_session, local_bootstrap, login, logout, profile,
+    set_local_bootstrap_mode, setup_local_pin, verify_local_pin,
+};
 pub use contracts::contract_routes;
 pub use daily_report::daily_report_routes;
 pub use files::{serve_file, upload_files};
@@ -942,6 +945,11 @@ pub fn batch4_routes() -> Router<LocalState> {
     Router::new()
         // Time & Auth (5 endpoints + /time)
         .route("/time", get(offline::server_time_full))
+        .route("/local/bootstrap", get(auth::local_bootstrap))
+        .route("/local/bootstrap/mode", post(auth::set_local_bootstrap_mode))
+        .route("/local/auth/auto-login", post(auth::auto_login))
+        .route("/local/pin/setup", post(auth::setup_local_pin))
+        .route("/local/pin/verify", post(auth::verify_local_pin))
         .route("/auth/login", post(auth::login))
         .route("/auth/profile", get(auth::profile))
         .route("/auth/file-session", get(auth::file_session))

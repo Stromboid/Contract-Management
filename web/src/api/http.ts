@@ -81,7 +81,9 @@ http.interceptors.response.use(
         // 刷新失败（如 token 也过期）→ 走普通错误提示
       }
     }
-    message.error(msg);
+    if (!(error?.config as any)?.silentError) {
+      message.error(msg);
+    }
     return Promise.reject(error);
   },
 );

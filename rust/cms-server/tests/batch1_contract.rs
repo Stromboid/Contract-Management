@@ -3002,3 +3002,112 @@ async fn audit22_state_machine_and_amount_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase1_local_bootstrap_auto_login_and_pin() {
+    let (app, _store, dir, _admin_token) = setup_app().await;
+
+    // 1. Initial bootstrap state is unset
+    let (st, resp) = json_req(&app, "GET", "/api/local/bootstrap", "", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["appMode"].as_str(), Some("unset"));
+    assert_eq!(resp["data"]["pinEnabled"].as_bool(), Some(false));
+
+    // 2. auto-login rejected before mode is selected
+    let (st, _) = json_req(&app, "POST", "/api/local/auth/auto-login", "", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. First-time mode selection to single_user without auth
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/local/bootstrap/mode",
+        "",
+        None,
+        Some(json!({ "mode": "single_user" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["appMode"].as_str(), Some("single_user"));
+
+    // 4. Subsequent mode switch requires auth
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/local/bootstrap/mode",
+        "",
+        None,
+        Some(json!({ "mode": "cloud_bound" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 5. Loopback auto-login succeeds without password
+    let (st, resp) = json_req(&app, "POST", "/api/local/auth/auto-login", "", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let local_tok = resp["data"]["token"].as_str().unwrap().to_string();
+    assert_eq!(resp["data"]["user"]["isSuperAdmin"].as_bool(), Some(true));
+
+    // 6. Enable PIN -> auto-login requires PIN; wrong PIN rejected; right PIN succeeds
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/local/pin/setup",
+        &local_tok,
+        None,
+        Some(json!({ "enabled": true, "pin": "2468" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_req(&app, "POST", "/api/local/auth/auto-login", "", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/local/auth/auto-login",
+        "",
+        None,
+        Some(json!({ "pin": "0000" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/local/auth/auto-login",
+        "",
+        None,
+        Some(json!({ "pin": "2468" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(resp["data"]["token"].as_str().is_some());
+
+    // 7. Verify & disable PIN
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/local/pin/verify",
+        &local_tok,
+        None,
+        Some(json!({ "pin": "2468" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/local/pin/setup",
+        &local_tok,
+        None,
+        Some(json!({ "enabled": false, "currentPin": "2468" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

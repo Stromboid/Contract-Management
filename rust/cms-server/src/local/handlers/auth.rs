@@ -224,6 +224,15 @@ pub async fn login(
     let _ = store
         .record_login_log(Some(&user.id), &username, "SUCCESS", ip.as_deref(), ua.as_deref(), None)
         .await;
+    issue_local_session_response(store, &headers, &user, rid).await
+}
+
+async fn issue_local_session_response(
+    store: &LocalStore,
+    headers: &HeaderMap,
+    user: &crate::local::store::LocalUser,
+    rid: Option<String>,
+) -> Result<Response, ApiError> {
     let exp = Utc::now().timestamp() + 7 * 24 * 3600;
     let claims = JwtClaims {
         sub: user.id.clone(),
@@ -260,11 +269,311 @@ pub async fn login(
         },
         "projects": projects,
     });
-    let secure = cookie_is_secure(&headers);
+    let secure = cookie_is_secure(headers);
     let mut res = Json(ApiResponse::ok_with_request_id(data, rid)).into_response();
     res.headers_mut()
         .insert(header::SET_COOKIE, cookie_header(Some(&token), "/", secure));
     Ok(res)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let without_port = if h.starts_with('[') {
+        h.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(without_port, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_request(headers: &HeaderMap) -> bool {
+    if let Some(ip) = extract_client_ip(headers) {
+        let lower = ip.trim().to_ascii_lowercase();
+        if lower != "127.0.0.1" && lower != "::1" && lower != "localhost" {
+            return false;
+        }
+    }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        return is_loopback_host(host);
+    }
+    true
+}
+
+pub async fn local_bootstrap(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+) -> Result<Json<ApiResponse<Value>>, ApiError> {
+    let store = &state.store;
+    let rid = request_id_from_headers(&headers);
+    let app_mode = store
+        .get_internal_param("local.app_mode")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取本地模式失败: {}", e), rid.clone()))?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "unset".to_string());
+    let pin_enabled = store
+        .get_internal_param("local.pin_enabled")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取 PIN 配置失败: {}", e), rid.clone()))?
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    let cloud_server_url = store
+        .get_internal_param("local.cloud_server_url")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let cloud_username = store
+        .get_internal_param("local.cloud_username")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let cloud_bound = cloud_server_url.is_some() && cloud_username.is_some();
+
+    Ok(Json(ApiResponse::ok_with_request_id(
+        json!({
+            "appMode": app_mode,
+            "pinEnabled": pin_enabled,
+            "cloudBound": cloud_bound,
+            "cloudServerUrl": cloud_server_url,
+            "cloudUsername": cloud_username,
+        }),
+        rid,
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapModeBody {
+    mode: String,
+}
+
+pub async fn set_local_bootstrap_mode(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Json(body): Json<BootstrapModeBody>,
+) -> Result<Json<ApiResponse<Value>>, ApiError> {
+    let store = &state.store;
+    let rid = request_id_from_headers(&headers);
+    if !is_loopback_request(&headers) {
+        return Err(ApiError::forbidden("仅允许本机回环地址切换本地运行模式", rid));
+    }
+    let mode = body.mode.trim();
+    if !matches!(mode, "single_user" | "cloud_bound") {
+        return Err(ApiError::bad_request(
+            "运行模式仅支持 single_user 或 cloud_bound",
+            rid,
+        ));
+    }
+    let current = store
+        .get_internal_param("local.app_mode")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取本地模式失败: {}", e), rid.clone()))?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "unset".to_string());
+    if current != "unset" {
+        let auth = authenticate_local(store, &headers, &Method::POST).await?;
+        if !auth.is_super_admin {
+            return Err(ApiError::forbidden("仅管理员可切换运行模式", rid));
+        }
+    }
+    store
+        .set_internal_param("local.app_mode", mode)
+        .await
+        .map_err(|e| ApiError::internal(format!("保存运行模式失败: {}", e), rid.clone()))?;
+    Ok(Json(ApiResponse::ok_with_request_id(
+        json!({ "appMode": mode }),
+        rid,
+    )))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoLoginBody {
+    pin: Option<String>,
+}
+
+pub async fn auto_login(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    body_opt: Option<Json<AutoLoginBody>>,
+) -> Result<Response, ApiError> {
+    let store = &state.store;
+    let rid = request_id_from_headers(&headers);
+    if !is_loopback_request(&headers) {
+        return Err(ApiError::forbidden("免登入口仅允许本机回环地址访问", rid));
+    }
+    let app_mode = store
+        .get_internal_param("local.app_mode")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取本地模式失败: {}", e), rid.clone()))?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "unset".to_string());
+    if app_mode == "unset" {
+        return Err(ApiError::bad_request("首次启动请先选择运行模式", rid));
+    }
+
+    let pin_enabled = store
+        .get_internal_param("local.pin_enabled")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取 PIN 配置失败: {}", e), rid.clone()))?
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    if pin_enabled {
+        let pin = body_opt
+            .as_ref()
+            .and_then(|b| b.pin.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        let now = now_ms();
+        let pin_key = format!(
+            "pin:{}",
+            extract_client_ip(&headers).unwrap_or_else(|| "local".to_string())
+        );
+        if let Err(msg) = check_throttle(&pin_key, now) {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, 42900, msg, rid));
+        }
+        let pin_hash = store
+            .get_internal_param("local.pin_hash")
+            .await
+            .map_err(|e| ApiError::internal(format!("读取 PIN 哈希失败: {}", e), rid.clone()))?
+            .unwrap_or_default();
+        if pin.is_empty() || pin_hash.is_empty() || !bcrypt::verify(pin, &pin_hash).unwrap_or(false)
+        {
+            record_throttle_failure(&pin_key, now);
+            return Err(ApiError::unauthorized("本机解锁 PIN 错误", rid));
+        }
+        clear_throttle(&pin_key);
+    }
+
+    let user = store
+        .find_default_local_admin()
+        .await
+        .map_err(|e| ApiError::internal(format!("查询本地管理员失败: {}", e), rid.clone()))?
+        .ok_or_else(|| ApiError::unauthorized("未找到可用的本地管理员账号", rid.clone()))?;
+    let ip = extract_client_ip(&headers);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let _ = store.touch_user_last_login(&user.id).await;
+    let _ = store
+        .record_login_log(
+            Some(&user.id),
+            &user.username,
+            "AUTO_LOGIN",
+            ip.as_deref(),
+            ua.as_deref(),
+            None,
+        )
+        .await;
+    issue_local_session_response(store, &headers, &user, rid).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupPinBody {
+    enabled: bool,
+    pin: Option<String>,
+    current_pin: Option<String>,
+}
+
+pub async fn setup_local_pin(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Json(body): Json<SetupPinBody>,
+) -> Result<Json<ApiResponse<Value>>, ApiError> {
+    let store = &state.store;
+    let rid = request_id_from_headers(&headers);
+    let auth = authenticate_local(store, &headers, &Method::POST).await?;
+    if !auth.is_super_admin {
+        return Err(ApiError::forbidden("仅管理员可设置本机锁屏 PIN", rid));
+    }
+    let currently_enabled = store
+        .get_internal_param("local.pin_enabled")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取 PIN 状态失败: {}", e), rid.clone()))?
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    let existing_hash = store
+        .get_internal_param("local.pin_hash")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取 PIN 哈希失败: {}", e), rid.clone()))?
+        .unwrap_or_default();
+
+    if currently_enabled && !existing_hash.is_empty() {
+        let cur = body.current_pin.as_deref().map(str::trim).unwrap_or("");
+        if !bcrypt::verify(cur, &existing_hash).unwrap_or(false) {
+            return Err(ApiError::forbidden("当前本机 PIN 不正确", rid));
+        }
+    }
+
+    if body.enabled {
+        let new_pin = body.pin.as_deref().map(str::trim).unwrap_or("");
+        if new_pin.len() < 4 || new_pin.len() > 16 {
+            return Err(ApiError::bad_request("PIN 长度需为 4 到 16 位", rid));
+        }
+        let hash = bcrypt::hash(new_pin, 10)
+            .map_err(|e| ApiError::internal(format!("PIN 哈希失败: {}", e), rid.clone()))?;
+        store
+            .set_internal_param("local.pin_hash", &hash)
+            .await
+            .map_err(|e| ApiError::internal(format!("保存 PIN 失败: {}", e), rid.clone()))?;
+        store
+            .set_internal_param("local.pin_enabled", "true")
+            .await
+            .map_err(|e| ApiError::internal(format!("保存 PIN 状态失败: {}", e), rid.clone()))?;
+        Ok(Json(ApiResponse::ok_with_request_id(
+            json!({ "pinEnabled": true }),
+            rid,
+        )))
+    } else {
+        store
+            .set_internal_param("local.pin_enabled", "false")
+            .await
+            .map_err(|e| ApiError::internal(format!("关闭 PIN 失败: {}", e), rid.clone()))?;
+        store
+            .set_internal_param("local.pin_hash", "")
+            .await
+            .map_err(|e| ApiError::internal(format!("清除 PIN 失败: {}", e), rid.clone()))?;
+        Ok(Json(ApiResponse::ok_with_request_id(
+            json!({ "pinEnabled": false }),
+            rid,
+        )))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyPinBody {
+    pin: String,
+}
+
+pub async fn verify_local_pin(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Json(body): Json<VerifyPinBody>,
+) -> Result<Json<ApiResponse<bool>>, ApiError> {
+    let store = &state.store;
+    let rid = request_id_from_headers(&headers);
+    let auth = authenticate_local(store, &headers, &Method::POST).await?;
+    let pin_key = format!("pin_verify:{}", auth.user_id);
+    let now = now_ms();
+    if let Err(msg) = check_throttle(&pin_key, now) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, 42900, msg, rid));
+    }
+    let pin_hash = store
+        .get_internal_param("local.pin_hash")
+        .await
+        .map_err(|e| ApiError::internal(format!("读取 PIN 哈希失败: {}", e), rid.clone()))?
+        .unwrap_or_default();
+    if pin_hash.is_empty() || !bcrypt::verify(body.pin.trim(), &pin_hash).unwrap_or(false) {
+        record_throttle_failure(&pin_key, now);
+        return Err(ApiError::unauthorized("本机解锁 PIN 错误", rid));
+    }
+    clear_throttle(&pin_key);
+    Ok(Json(ApiResponse::ok_with_request_id(true, rid)))
 }
 
 pub async fn profile(

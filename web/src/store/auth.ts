@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { authApi } from '@/api/auth';
+import { authApi, type BootstrapState } from '@/api/auth';
 import { clearMenuCache } from '@/components/Sider/utils/storage';
 
 export interface UserInfo {
@@ -18,6 +18,11 @@ interface AuthState {
   projects: any[];
   currentProjectId: string;
   params: Record<string, string>;
+  bootstrap: BootstrapState | null;
+  bootstrapLoaded: boolean;
+  fetchBootstrap: () => Promise<BootstrapState>;
+  setLocalMode: (mode: 'single_user' | 'cloud_bound') => Promise<void>;
+  autoLoginLocal: (pin?: string) => Promise<any>;
   login: (username: string, password: string) => Promise<any>;
   loadProfile: () => Promise<void>;
   /** 只刷新项目列表并重新校验当前项目 id（新建/删除项目后调用，无需整页刷新） */
@@ -34,6 +39,51 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   projects: [],
   currentProjectId: localStorage.getItem('cms_project_id') || '',
   params: {},
+  bootstrap: null,
+  bootstrapLoaded: false,
+
+  fetchBootstrap: async () => {
+    try {
+      const data = await authApi.localBootstrap();
+      const st: BootstrapState = { ...data, isLocalServer: true };
+      set({ bootstrap: st, bootstrapLoaded: true });
+      return st;
+    } catch {
+      const fallback: BootstrapState = {
+        isLocalServer: false,
+        appMode: 'cloud_bound',
+        pinEnabled: false,
+        cloudBound: false,
+      };
+      set({ bootstrap: fallback, bootstrapLoaded: true });
+      return fallback;
+    }
+  },
+
+  setLocalMode: async (mode) => {
+    await authApi.setLocalMode(mode);
+    const cur = get().bootstrap;
+    set({
+      bootstrap: cur
+        ? { ...cur, appMode: mode }
+        : { isLocalServer: true, appMode: mode, pinEnabled: false, cloudBound: false },
+    });
+  },
+
+  autoLoginLocal: async (pin) => {
+    const res = await authApi.autoLoginLocal(pin);
+    localStorage.setItem('cms_token', res.token);
+    const projectId = res.projects?.[0]?.id || '';
+    localStorage.setItem('cms_project_id', projectId);
+    set({
+      token: res.token,
+      user: res.user,
+      permissions: res.user?.permissions || [],
+      projects: res.projects || [],
+      currentProjectId: projectId,
+    });
+    return res;
+  },
 
   login: async (username, password) => {
     const res = await authApi.login(username, password);

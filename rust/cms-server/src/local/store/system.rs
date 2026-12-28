@@ -31,7 +31,10 @@ const WEAK_PASSWORDS: &[&str] = &[
 ];
 
 pub fn is_secret_param_key(key: &str) -> bool {
-    matches!(key.trim(), "ai.apiKey" | "s3_secret")
+    matches!(
+        key.trim(),
+        "ai.apiKey" | "s3_secret" | "local.pin_hash" | "local.cloud_token"
+    )
 }
 
 pub fn check_password_strength(password: &str) -> Option<&'static str> {
@@ -1003,6 +1006,55 @@ impl LocalStore {
         }
         tx.commit().await.map_err(db_err)?;
         self.list_sys_params().await
+    }
+
+    pub async fn get_internal_param(&self, key: &str) -> DomainResult<Option<String>> {
+        let val: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM sys_params WHERE key = ? AND deleted = 0 LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(val)
+    }
+
+    pub async fn set_internal_param(&self, key: &str, value: &str) -> DomainResult<()> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let exist: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM sys_params WHERE key = ? AND deleted = 0 LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(eid) = exist {
+            sqlx::query(
+                "UPDATE sys_params SET value = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            )
+            .bind(value)
+            .bind(now)
+            .bind(&eid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO sys_params (id, key, value, remark, version, synced, deleted, created_at, updated_at)
+                 VALUES (?, ?, ?, NULL, 0, 0, 0, ?, ?)",
+            )
+            .bind(Uuid::new_v4().simple().to_string())
+            .bind(key)
+            .bind(value)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     // ---------------- Logs & MCP Audit ----------------
