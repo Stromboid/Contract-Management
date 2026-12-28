@@ -199,11 +199,16 @@ function ContractMaterialsList() {
     { title: '合同编号', dataIndex: 'contractCode', width: 200, fixed: 'left', render: (v: any) => v || '-' },
     { title: '合同名称', dataIndex: 'contractName', width: 200, ellipsis: true, render: (v: any) => v || '-' },
     { title: '供应商名称', dataIndex: 'supplierName', width: 170, ellipsis: true, render: (v: any) => v || '-' },
+    { title: '材料类别', key: 'categoryLevel1', width: 110, render: (_: any, r: any) => r.materialBase?.categoryLevel1 || '-' },
+    { title: '物资种类', key: 'categoryLevel2', width: 110, render: (_: any, r: any) => r.materialBase?.categoryLevel2 || '-' },
+    { title: '安全物资', key: 'isSafety', width: 90, render: (_: any, r: any) => (r.materialBase?.isSafetyMaterial ? <Tag color="red">是</Tag> : <Tag>否</Tag>) },
     { title: '物资名称', key: 'materialName', width: 180, render: (_: any, r: any) => r.materialBase?.name || '-' },
     { title: '规格型号', key: 'spec', width: 150, render: (_: any, r: any) => r.materialBase?.spec || '-' },
     { title: '计量单位', dataIndex: 'unit', width: 100 },
     { title: '暂定数量', dataIndex: 'qty', width: 120, align: 'right' as const, render: (v: any) => fmtNum(v) },
     { title: '税前单价', dataIndex: 'priceBeforeTax', width: 130, align: 'right' as const, render: (v: any) => fmtNum(v, 2) },
+    { title: '标准成本单价', dataIndex: 'stdCostPrice', width: 130, align: 'right' as const, render: (v: any) => (v == null ? '-' : fmtNum(v, 2)) },
+    { title: '收入单价', dataIndex: 'incomePrice', width: 120, align: 'right' as const, render: (v: any) => (v == null ? '-' : fmtNum(v, 2)) },
     { title: '税率(%)', dataIndex: 'taxRatePct', width: 100, align: 'right' as const, render: (v: any) => (v == null ? '-' : `${Number(v).toFixed(2)}`) },
     { title: '含税单价（自动）', dataIndex: 'priceWithTax', width: 150, align: 'right' as const, render: (v: any) => <Tag color="geekblue">{fmtNum(v, 2)}</Tag> },
     { title: '暂定含税合价（自动）', dataIndex: 'totalWithTax', width: 170, align: 'right' as const, render: (v: any) => <Tag color="geekblue">{fmtNum(v, 2)}</Tag> },
@@ -508,6 +513,12 @@ function MaterialRowEditor({ seed }: { seed: unknown }) {
             <InputNumber style={{ width: '100%' }} min={0} precision={4} />
           </Form.Item>
           <Form.Item name="priceBeforeTax" label="税前单价" style={{ width: 160 }}>
+            <InputNumber style={{ width: '100%' }} min={0} precision={4} />
+          </Form.Item>
+          <Form.Item name="stdCostPrice" label="标准成本单价" style={{ width: 160 }}>
+            <InputNumber style={{ width: '100%' }} min={0} precision={4} />
+          </Form.Item>
+          <Form.Item name="incomePrice" label="收入单价" style={{ width: 160 }}>
             <InputNumber style={{ width: '100%' }} min={0} precision={4} />
           </Form.Item>
           <Form.Item name="taxRatePct" label="税率 (%，留空继承合同税率)" style={{ width: 200 }}>

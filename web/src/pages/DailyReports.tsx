@@ -3,7 +3,7 @@ import { useContractOptions } from '@/hooks/useContractOptions';
 import { formatNumber } from '@/utils/money';
 import { formatMoney } from '@/utils/money';
 import { withToken } from '../utils/download';
-import { Card, Table, Button, Form, InputNumber, DatePicker, Select, Space } from 'antd';
+import { Card, Table, Button, Form, InputNumber, DatePicker, Select, Space, Segmented, Tag } from 'antd';
 import { ExportOutlined } from '@ant-design/icons';
 import { dailyApi, supplierApi } from '@/api/business';
 import { dictApi } from '@/api/dict';
@@ -75,9 +75,17 @@ const FIELDS: F[] = [
   { key: 'subcontractPeriod', label: '分包计价账期', kind: 'text', width: 130 },
   { key: 'incomePrice', label: '收入单价', kind: 'number', width: 120 },
   { key: 'incomeAmount', label: '收入合价', kind: 'formatMoney', width: 140 },
-  { key: 'stdPrice', label: '标准单价', kind: 'number', width: 120 },
+  { key: 'stdPrice', label: '标准成本单价', kind: 'number', width: 120 },
   { key: 'stdAmount', label: '标准合价', kind: 'formatMoney', width: 140 },
+  { key: 'costReduceAmount', label: '成本降低额', kind: 'formatMoney', width: 130 },
+  { key: 'costReduceRate', label: '成本降低率', kind: 'text', width: 110 },
+  { key: 'noYunzhuReason', label: '未云筑验收原因', kind: 'text', width: 160 },
+  { key: 'supplierReconciled', label: '是否供应商对账', kind: 'dict', dict: 'yes_no', width: 130 },
+  { key: 'laborReconciled', label: '是否劳务队对账', kind: 'dict', dict: 'yes_no', width: 130 },
 ];
+
+const RECEIPT_VIEW_KEYS = new Set(['entryDate', 'contractId', 'supplierId', 'receiveUnit', 'receiver', 'usePosition', 'materialName', 'spec', 'unit', 'settleQty', 'priceAfterTax', 'amountAfterTax', 'receiptNo', 'remark']);
+const ACCOUNTING_VIEW_KEYS = new Set(['periodYear', 'periodMonth', 'entryDate', 'contractId', 'isAsset', 'isSafetyMaterial', 'sourceCode', 'materialCategory', 'materialType', 'materialName', 'spec', 'unit', 'isWeighed', 'weighQty', 'deductQty', 'settleQty', 'priceBeforeTax', 'taxRatePct', 'priceAfterTax', 'amountBeforeTax', 'amountAfterTax', 'stdPrice', 'costReduceAmount', 'costReduceRate', 'noYunzhuReason', 'laborContract', 'isProxy', 'supplierReconciled', 'laborReconciled']);
 
 /**
  * 手机端（窄容器 <720px）默认列集（docs/09 §4 阶段 B）：
@@ -108,6 +116,7 @@ export function DailyReports() {
   const { contracts } = useContractOptions();
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [unitDict, setUnitDict] = useState<{ value: string; label: string }[]>(unitDictCache || []);
+  const [viewMode, setViewMode] = useState<'receipt' | 'accounting' | 'all'>('all');
   const tabRefresh = useTabRefresh('/daily/report');
   const { ref: cqRef, size: containerSize } = useContainerWidth<HTMLDivElement>();
   const { loading, list, search, reload, pagination } = useTable<any>((p) => dailyApi.list(p));
@@ -134,7 +143,34 @@ export function DailyReports() {
     search(p);
   };
 
-  const columns = FIELDS.map((f) => {
+  const columns = FIELDS.filter((f) => viewMode === 'all' || (viewMode === 'receipt' ? RECEIPT_VIEW_KEYS.has(f.key) : ACCOUNTING_VIEW_KEYS.has(f.key))).map((f) => {
+    if (f.key === 'costReduceAmount') {
+      return {
+        title: f.label,
+        dataIndex: f.key,
+        width: f.width,
+        render: (_: any, r: any) => {
+          const std = Number(r.stdPrice ?? r.priceBeforeTax ?? 0);
+          const pre = Number(r.priceBeforeTax ?? 0);
+          const qty = Number(r.settleQty ?? 0);
+          return formatMoney(r.costReduceAmount ?? (std - pre) * qty);
+        },
+      };
+    }
+    if (f.key === 'costReduceRate') {
+      return {
+        title: f.label,
+        dataIndex: f.key,
+        width: f.width,
+        render: (_: any, r: any) => {
+          const std = Number(r.stdPrice ?? 0);
+          const pre = Number(r.priceBeforeTax ?? 0);
+          if (!std) return '-';
+          const pct = (((std - pre) / std) * 100).toFixed(1);
+          return <Tag color={Number(pct) >= 0 ? 'green' : 'red'}>{pct}%</Tag>;
+        },
+      };
+    }
     if (f.kind === 'contractSelect') {
       return { title: f.label, dataIndex: f.key, width: f.width, fixed: f.fixed, render: (_: any, row: any) => row.contract?.code || '-' };
     }
@@ -166,6 +202,15 @@ export function DailyReports() {
       title="总日报"
       extra={
         <Space wrap>
+          <Segmented
+            value={viewMode}
+            onChange={(v) => setViewMode(v as any)}
+            options={[
+              { label: '单据视角', value: 'receipt' },
+              { label: '核算视角', value: 'accounting' },
+              { label: '全量列', value: 'all' },
+            ]}
+          />
           <Button icon={<ExportOutlined />} onClick={() => window.open(withToken(dailyApi.exportUrl()))}>导出</Button>
         </Space>
       }

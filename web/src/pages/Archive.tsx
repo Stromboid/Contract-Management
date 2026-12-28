@@ -117,8 +117,7 @@ export function Archive() {
       ) : (
         <>
           <div className="cms-hint" style={{ marginBottom: 12 }}>
-            共 {data?.total ?? 0} 个文件 · 目录结构与需求归档格式一致（项目简称/业务类型/附件名称.扩展名）；
-            台账 Excel 为导出时的最新数据，扫描件图片自动转为 PDF。
+            共 {data?.total ?? 0} 个文件 · 按 11 卷标准归档目录组织（2 结算台账仅含台账；5 物资结算按合同分卷仅归档签字 PDF；8 发票台账自动更名归档；6/9/10/11 同步分包领用、盈亏、节超与授权盖章件）。
             {data?.manifest?.name ? (
               <>
                 {' '}

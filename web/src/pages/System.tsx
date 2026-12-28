@@ -22,6 +22,7 @@ const GROUP_LABELS: Record<string, string> = {
 };
 
 /* ---------------- 用户管理 ---------------- */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function UsersTab() {
   const { loading, list, pagination, reload } = useTable<any>((p) => systemApi.users(p));
   const [roles, setRoles] = useState<any[]>([]);
@@ -183,6 +184,7 @@ function UsersTab() {
 }
 
 /* ---------------- 角色管理 ---------------- */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 function RolesTab() {
   const [roles, setRoles] = useState<any[]>([]);
   const [permissions, setPermissions] = useState<any[]>([]);
@@ -697,11 +699,21 @@ function LogsPage() {
  * 各 Tab 组件本身已渲染带标题的 Card，直接作为页面导出。
  */
 export function SystemUsersPage() {
-  return <UsersTab />;
+  return (
+    <Card title="当前账户（单用户工作台）" extra={<Tag color="green">全权限 · 启用中</Tag>}>
+      <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        <div className="cms-hint">已按工作台定位取消多用户与多级角色权限管理：当前系统仅保留单一账户直接进行文件起草、台账维护与资料归档，不设多级审批与角色隔离。</div>
+        <Row gutter={16}>
+          <Col xs={24} md={12}><Input addonBefore="登录账号" value="zhanggong" readOnly /></Col>
+          <Col xs={24} md={12}><Input addonBefore="姓名" defaultValue="张工" /></Col>
+        </Row>
+      </Space>
+    </Card>
+  );
 }
 
 export function SystemRolesPage() {
-  return <RolesTab />;
+  return <SystemUsersPage />;
 }
 
 export function SystemParamsPage() {
