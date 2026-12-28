@@ -37,6 +37,17 @@ pub fn is_secret_param_key(key: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct CloudBindingInfo {
+    pub server_url: String,
+    pub user_id: String,
+    pub username: String,
+    pub token: String,
+    pub auth_expired: bool,
+    pub last_sync_at: Option<i64>,
+    pub cloud_project_id: Option<String>,
+}
+
 pub fn check_password_strength(password: &str) -> Option<&'static str> {
     if password.is_empty() {
         return Some("密码不能为空");
@@ -1055,6 +1066,116 @@ impl LocalStore {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(())
+    }
+
+    pub async fn save_cloud_binding(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        username: &str,
+        token: &str,
+    ) -> DomainResult<()> {
+        let encrypted = crate::local::secret::protect_secret(token);
+        self.set_internal_param("local.cloud_server_url", server_url.trim_end_matches('/'))
+            .await?;
+        self.set_internal_param("local.cloud_user_id", user_id).await?;
+        self.set_internal_param("local.cloud_username", username).await?;
+        self.set_internal_param("local.cloud_token", &encrypted).await?;
+        self.set_internal_param("local.cloud_auth_expired", "false").await?;
+        Ok(())
+    }
+
+    pub async fn get_cloud_binding(&self) -> DomainResult<Option<CloudBindingInfo>> {
+        let server_url = self
+            .get_internal_param("local.cloud_server_url")
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let username = self
+            .get_internal_param("local.cloud_username")
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (Some(server_url), Some(username)) = (server_url, username) else {
+            return Ok(None);
+        };
+        let user_id = self
+            .get_internal_param("local.cloud_user_id")
+            .await?
+            .unwrap_or_default();
+        let stored_tok = self
+            .get_internal_param("local.cloud_token")
+            .await?
+            .unwrap_or_default();
+        let token = if stored_tok.is_empty() {
+            String::new()
+        } else {
+            crate::local::secret::unprotect_secret(&stored_tok).unwrap_or_default()
+        };
+        let auth_expired = self
+            .get_internal_param("local.cloud_auth_expired")
+            .await?
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false)
+            || token.is_empty();
+        let cloud_project_id = self
+            .get_internal_param("local.cloud_project_id")
+            .await?
+            .filter(|s| !s.trim().is_empty());
+        let last_sync_at = self
+            .get_meta("last_sync_at")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok());
+        Ok(Some(CloudBindingInfo {
+            server_url,
+            user_id,
+            username,
+            token,
+            auth_expired,
+            last_sync_at,
+            cloud_project_id,
+        }))
+    }
+
+    pub async fn set_cloud_auth_expired(&self, expired: bool) -> DomainResult<()> {
+        self.set_internal_param(
+            "local.cloud_auth_expired",
+            if expired { "true" } else { "false" },
+        )
+        .await
+    }
+
+    pub async fn clear_cloud_binding(&self) -> DomainResult<()> {
+        self.set_internal_param("local.cloud_token", "").await?;
+        self.set_internal_param("local.cloud_auth_expired", "false")
+            .await?;
+        self.set_internal_param("local.cloud_username", "").await?;
+        self.set_internal_param("local.cloud_user_id", "").await?;
+        Ok(())
+    }
+
+    pub async fn count_unsynced_local_changes(&self) -> DomainResult<i64> {
+        let mut total: i64 = 0;
+        for tbl in [
+            "projects",
+            "suppliers",
+            "contracts",
+            "settlements",
+            "invoices",
+            "payment_records",
+            "receipt_orders",
+            "daily_reports",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {} WHERE synced = 0", tbl);
+            let cnt: i64 = sqlx::query_scalar(&sql)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+            total += cnt;
+        }
+        Ok(total)
     }
 
     // ---------------- Logs & MCP Audit ----------------

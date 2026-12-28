@@ -3111,3 +3111,51 @@ async fn phase1_local_bootstrap_auto_login_and_pin() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase2_cloud_binding_encryption_and_status() {
+    let (app, store, dir, admin_token) = setup_app().await;
+
+    // 1. Initially disconnected
+    let (st, resp) = json_req(&app, "GET", "/api/local/cloud/status", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["connected"].as_bool(), Some(false));
+
+    // 2. Save encrypted cloud binding -> status exposes metadata only, never raw token; sys_params masks secret
+    store
+        .save_cloud_binding("https://nas.example.com:8443/", "u-cloud-1", "alice", "secret-jwt-token")
+        .await
+        .unwrap();
+    let binding = store.get_cloud_binding().await.unwrap().unwrap();
+    assert_eq!(binding.server_url, "https://nas.example.com:8443");
+    assert_eq!(binding.token, "secret-jwt-token");
+    assert!(!binding.auth_expired);
+
+    let sys_params = store.list_sys_params().await.unwrap();
+    assert!(
+        sys_params.iter().all(|p| p.key != "local.cloud_token" && p.key != "local.pin_hash"),
+        "secret local keys must never appear in list_sys_params"
+    );
+
+    let (st, resp) = json_req(&app, "GET", "/api/local/cloud/status", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["connected"].as_bool(), Some(true));
+    assert_eq!(resp["data"]["username"].as_str(), Some("alice"));
+    assert_eq!(resp["data"]["authExpired"].as_bool(), Some(false));
+    assert!(resp["data"].get("token").is_none());
+
+    // 3. Mark expired -> status reflects authExpired without breaking local access
+    store.set_cloud_auth_expired(true).await.unwrap();
+    let (st, resp) = json_req(&app, "GET", "/api/local/cloud/status", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["authExpired"].as_bool(), Some(true));
+
+    // 4. Disconnect clears binding
+    let (st, _) = json_req(&app, "POST", "/api/local/cloud/disconnect", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, resp) = json_req(&app, "GET", "/api/local/cloud/status", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["connected"].as_bool(), Some(false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

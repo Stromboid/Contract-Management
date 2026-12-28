@@ -50,7 +50,8 @@ pub use receipt_order::receipt_order_routes;
 pub use settlement::settlement_routes;
 pub use suppliers::{create_supplier, delete_supplier, get_supplier, list_suppliers, update_supplier};
 pub use sync::{
-    get_s3_config, local_backup, put_s3_config, run_sync_handler, sync_status, test_s3_config,
+    cloud_disconnect, cloud_login, cloud_sync_status, get_s3_config, local_backup, put_s3_config,
+    run_sync_handler, sync_status, test_s3_config,
 };
 
 use crate::auth::{extract_token, request_id_from_headers, verify_jwt_hs256, ApiError, AuthUser};
@@ -950,6 +951,9 @@ pub fn batch4_routes() -> Router<LocalState> {
         .route("/local/auth/auto-login", post(auth::auto_login))
         .route("/local/pin/setup", post(auth::setup_local_pin))
         .route("/local/pin/verify", post(auth::verify_local_pin))
+        .route("/local/cloud/status", get(sync::cloud_sync_status))
+        .route("/local/cloud/login", post(sync::cloud_login))
+        .route("/local/cloud/disconnect", post(sync::cloud_disconnect))
         .route("/auth/login", post(auth::login))
         .route("/auth/profile", get(auth::profile))
         .route("/auth/file-session", get(auth::file_session))
