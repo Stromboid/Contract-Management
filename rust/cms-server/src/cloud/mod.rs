@@ -11,3 +11,4 @@ pub mod guard;
 pub mod import_worker;
 pub mod schema;
 pub mod static_web;
+pub mod sync;

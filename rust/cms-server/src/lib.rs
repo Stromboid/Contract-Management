@@ -276,6 +276,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(cloud::files::upload_files).layer(axum::extract::DefaultBodyLimit::max(520 * 1024 * 1024)),
         )
         .route("/files/*key", get(cloud::files::serve_file))
+        .route("/sync/projects", get(cloud::sync::list_sync_projects))
+        .route("/sync/push", post(cloud::sync::push_sync))
+        .route("/sync/pull", get(cloud::sync::pull_sync))
+        .route(
+            "/sync/files/upload",
+            post(cloud::files::upload_files).layer(axum::extract::DefaultBodyLimit::max(520 * 1024 * 1024)),
+        )
+        .route("/sync/files/*key", get(cloud::files::serve_file))
         .fallback(cloud::static_web::api_not_found);
 
     let router = Router::new()

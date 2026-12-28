@@ -3159,3 +3159,188 @@ async fn phase2_cloud_binding_encryption_and_status() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase3_phase4_http_sync_and_first_bind_merge() {
+    use axum::{extract::State as AxumState, http::HeaderMap, routing::{get, post}, Json as AxumJson, Router};
+    use std::sync::{Arc, Mutex};
+
+    let (app, store, dir, admin_token) = setup_app().await;
+
+    // Seed local supplier + contract created by local admin
+    let sup = store
+        .create_supplier(&json!({ "name": "Local Sync Sup", "category": "SUPPLIER", "projectId": "local-default-project" }))
+        .await
+        .unwrap();
+    let contract = store
+        .create_contract_full(
+            &json!({
+                "code": "HT-SYNC-01",
+                "name": "Local Sync Contract",
+                "typeCode": "MATERIAL",
+                "supplierId": sup.id,
+                "amount": 12000
+            }),
+            Some("local-default-project"),
+            Some("admin"),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Spin up mock cloud server
+    #[derive(Clone, Default)]
+    struct MockCloud {
+        pushed_ids: Arc<Mutex<Vec<String>>>,
+    }
+    let mock_state = MockCloud::default();
+    let mock_router = Router::new()
+        .route(
+            "/api/auth/login",
+            post(|| async {
+                AxumJson(json!({
+                    "code": 0,
+                    "data": {
+                        "token": "mock-cloud-jwt",
+                        "user": { "id": "cloud-u-1", "username": "alice" },
+                        "projects": [{ "id": "cloud-p-existing", "name": "Existing Cloud Proj" }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/projects",
+            post(|| async {
+                AxumJson(json!({
+                    "code": 0,
+                    "data": { "id": "cloud-p-created", "name": "My Cloud Proj" }
+                }))
+            }),
+        )
+        .route(
+            "/api/sync/push",
+            post(|AxumState(st): AxumState<MockCloud>, headers: HeaderMap, AxumJson(body): AxumJson<Value>| async move {
+                let auth_hdr = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth_hdr == "Bearer expired-jwt" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        AxumJson(json!({ "code": 1401, "message": "expired" })),
+                    );
+                }
+                let mut applied = Vec::new();
+                if let Some(recs) = body.get("records").and_then(|v| v.as_array()) {
+                    let mut guard = st.pushed_ids.lock().unwrap();
+                    for r in recs {
+                        let et = r.get("entityType").and_then(|v| v.as_str()).unwrap_or("");
+                        let eid = r.get("entityId").and_then(|v| v.as_str()).unwrap_or("");
+                        let ver = r.get("version").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                        guard.push(format!("{}:{}", et, eid));
+                        applied.push(json!({ "entityType": et, "entityId": eid, "version": ver }));
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({
+                        "code": 0,
+                        "data": { "applied": applied, "skipped": [], "conflicts": [] }
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/api/sync/pull",
+            get(|| async {
+                AxumJson(json!({
+                    "code": 0,
+                    "data": {
+                        "records": [{
+                            "entityType": "supplier",
+                            "entityId": "remote-sup-1",
+                            "version": 1,
+                            "deleted": false,
+                            "updatedAt": 2000,
+                            "data": {
+                                "id": "remote-sup-1",
+                                "projectId": "local-default-project",
+                                "name": "Remote Cloud Supplier",
+                                "category": "SUPPLIER",
+                                "status": 1
+                            }
+                        }],
+                        "cursor": 2000
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/api/sync/files/upload",
+            post(|| async { AxumJson(json!({ "code": 0, "data": [] })) }),
+        )
+        .with_state(mock_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let server_url = format!("http://127.0.0.1:{}", mock_addr.port());
+
+    // 1. Login to mock cloud server
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/local/cloud/login",
+        &admin_token,
+        None,
+        Some(json!({ "serverUrl": server_url, "username": "alice", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cloud login failed: {:?}", resp);
+    assert_eq!(resp["data"]["username"].as_str(), Some("alice"));
+
+    // 2. Summary reflects local data
+    let (st, resp) = json_req(&app, "GET", "/api/local/cloud/summary", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(resp["data"]["contracts"].as_i64().unwrap_or(0) >= 1);
+
+    // 3. First bind with MERGE_TO_CLOUD -> remaps created_by, pushes local, pulls remote
+    let (st, resp) = json_req(
+        &app,
+        "POST",
+        "/api/local/cloud/bind",
+        &admin_token,
+        None,
+        Some(json!({ "strategy": "MERGE_TO_CLOUD", "createProjectName": "My Cloud Proj" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cloud bind failed: {:?}", resp);
+    assert_eq!(resp["data"]["cloudProjectId"].as_str(), Some("cloud-p-created"));
+    assert!(resp["data"]["report"]["pushed"].as_u64().unwrap_or(0) >= 1);
+    assert!(resp["data"]["report"]["pulled"].as_u64().unwrap_or(0) >= 1);
+
+    let updated_c = store.get_contract(&contract.id).await.unwrap().unwrap();
+    assert_eq!(updated_c.created_by.as_deref(), Some("cloud-u-1"));
+
+    // 4. Expired cloud token returns 401 and sets authExpired=true without blocking local reads
+    store
+        .save_cloud_binding(&server_url, "cloud-u-1", "alice", "expired-jwt")
+        .await
+        .unwrap();
+    let _ = store
+        .create_supplier(&json!({ "name": "Offline Queued Sup", "category": "SUPPLIER", "projectId": "local-default-project" }))
+        .await
+        .unwrap();
+    let (st, _) = json_req(&app, "POST", "/api/local/cloud/sync", &admin_token, None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, resp) = json_req(&app, "GET", "/api/local/cloud/status", &admin_token, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resp["data"]["authExpired"].as_bool(), Some(true));
+    assert!(resp["data"]["pendingCount"].as_i64().unwrap_or(0) >= 1);
+
+    mock_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

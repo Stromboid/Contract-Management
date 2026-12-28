@@ -1178,6 +1178,66 @@ impl LocalStore {
         Ok(total)
     }
 
+    pub async fn get_local_data_summary(&self) -> DomainResult<Value> {
+        let count_tbl = |sql: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0)
+        };
+        let projects = count_tbl("SELECT COUNT(*) FROM projects WHERE deleted = 0").await;
+        let suppliers = count_tbl("SELECT COUNT(*) FROM suppliers WHERE deleted = 0").await;
+        let contracts = count_tbl("SELECT COUNT(*) FROM contracts WHERE deleted = 0").await;
+        let settlements = count_tbl("SELECT COUNT(*) FROM settlements WHERE deleted = 0").await;
+        let invoices = count_tbl("SELECT COUNT(*) FROM invoices WHERE deleted = 0").await;
+        let files = count_tbl("SELECT COUNT(*) FROM files").await;
+        Ok(serde_json::json!({
+            "projects": projects,
+            "suppliers": suppliers,
+            "contracts": contracts,
+            "settlements": settlements,
+            "invoices": invoices,
+            "files": files,
+        }))
+    }
+
+    pub async fn remap_local_creator_and_mark_unsynced(
+        &self,
+        old_user_id: &str,
+        new_user_id: &str,
+    ) -> DomainResult<i64> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut updated: i64 = 0;
+        for tbl in ["contracts", "settlements", "daily_reports", "receipt_orders"] {
+            let sql = format!(
+                "UPDATE {} SET created_by = ?, synced = 0 WHERE (created_by = ? OR created_by = 'admin' OR created_by IS NULL OR created_by = '') AND deleted = 0",
+                tbl
+            );
+            if let Ok(r) = sqlx::query(&sql)
+                .bind(new_user_id)
+                .bind(old_user_id)
+                .execute(&mut *tx)
+                .await
+            {
+                updated += r.rows_affected() as i64;
+            }
+        }
+        for tbl in [
+            "projects",
+            "suppliers",
+            "invoices",
+            "payment_records",
+            "final_settlements",
+        ] {
+            let sql = format!("UPDATE {} SET synced = 0 WHERE deleted = 0", tbl);
+            if let Ok(r) = sqlx::query(&sql).execute(&mut *tx).await {
+                updated += r.rows_affected() as i64;
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
+    }
+
     // ---------------- Logs & MCP Audit ----------------
 
     pub async fn insert_login_log(
