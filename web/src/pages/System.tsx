@@ -3,7 +3,9 @@ import { formatDateTime } from '@/utils/money';
 import { Card, Table, Button, Form, Input, Select, Tree, Space, Modal, Popconfirm, Tag, Row, Col } from 'antd';
 import { message } from '@/utils/antdStatic';
 import { PlusOutlined, ReloadOutlined, DeleteOutlined } from '@ant-design/icons';
-import { systemApi } from '@/api/auth';
+import { authApi, systemApi } from '@/api/auth';
+import { checkDesktopUpdate, installDesktopUpdate, isTauriDesktop } from '@/components/AppUpdateChecker';
+import { useAuthStore } from '@/store/auth';
 import { useTable } from '@/hooks/useTable';
 import { TextArea } from '@/components/controls';
 
@@ -409,9 +411,21 @@ function ParamsTab() {
   const [saving, setSaving] = useState(false);
   const [groupKeyword, setGroupKeyword] = useState('');
   const [currentGroup, setCurrentGroup] = useState<string | null>(null);
+  const bootstrap = useAuthStore((s) => s.bootstrap);
+  const bootstrapLoaded = useAuthStore((s) => s.bootstrapLoaded);
+  const fetchBootstrap = useAuthStore((s) => s.fetchBootstrap);
+  const setLocalMode = useAuthStore((s) => s.setLocalMode);
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [pinDisableMode, setPinDisableMode] = useState(false);
+  const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [pinForm] = Form.useForm();
 
   const load = () => systemApi.params().then((r: any) => setParams(r || []));
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+    if (!bootstrapLoaded) fetchBootstrap().catch(() => undefined);
+  }, [bootstrapLoaded, fetchBootstrap]);
 
   /** 按参数键首段分组 */
   const groups = useMemo(() => {
@@ -449,7 +463,137 @@ function ParamsTab() {
 
   const currentLabel = GROUP_LABELS[currentGroup || ''] || currentGroup || '';
 
+  const openPinModal = (disable: boolean) => {
+    setPinDisableMode(disable);
+    pinForm.resetFields();
+    setPinModalOpen(true);
+  };
+
+  const submitPin = async () => {
+    if (pinSubmitting) return;
+    const vals = await pinForm.validateFields();
+    setPinSubmitting(true);
+    try {
+      await authApi.setupLocalPin({
+        enabled: !pinDisableMode,
+        pin: pinDisableMode ? undefined : vals.pin,
+        currentPin: vals.currentPin,
+      });
+      await fetchBootstrap();
+      message.success(pinDisableMode ? '已关闭本机 PIN 锁屏' : '本机 PIN 锁屏已更新');
+      setPinModalOpen(false);
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
+
+  const switchMode = async (next: 'single_user' | 'cloud_bound') => {
+    await setLocalMode(next);
+    message.success(next === 'single_user' ? '已切换为本机单人免登模式' : '已切换为团队/云端协作模式');
+  };
+
+  const handleManualUpdateCheck = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const res = await checkDesktopUpdate();
+      if (!res) return;
+      if (res.available) {
+        Modal.confirm({
+          title: `发现新版本 v${res.version}`,
+          content: res.body || `当前版本 v${res.currentVersion || '-'}，是否立即下载并重启安装？`,
+          okText: '立即更新',
+          cancelText: '稍后',
+          onOk: () => installDesktopUpdate(),
+        });
+      } else {
+        message.info(res.reason || `当前已是最新版本（v${res.currentVersion || '-'}）`);
+      }
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   return (
+    <>
+      {bootstrap?.isLocalServer && (
+        <Card
+          title="本机运行模式与锁屏 PIN"
+          style={{ marginBottom: 16 }}
+          extra={
+            <Space>
+              {isTauriDesktop() && (
+                <Button loading={checkingUpdate} onClick={() => void handleManualUpdateCheck()}>
+                  检查软件更新
+                </Button>
+              )}
+              <Button
+                onClick={() =>
+                  switchMode(bootstrap.appMode === 'single_user' ? 'cloud_bound' : 'single_user')
+                }
+              >
+                {bootstrap.appMode === 'single_user' ? '切换为云端协作模式' : '切换为本机单人免登'}
+              </Button>
+              <Button type="primary" onClick={() => openPinModal(false)}>
+                {bootstrap.pinEnabled ? '修改锁屏 PIN' : '开启锁屏 PIN'}
+              </Button>
+              {bootstrap.pinEnabled && (
+                <Button danger onClick={() => openPinModal(true)}>
+                  关闭锁屏 PIN
+                </Button>
+              )}
+            </Space>
+          }
+        >
+          <Space size={16}>
+            <span>
+              运行模式：
+              <Tag color={bootstrap.appMode === 'single_user' ? 'green' : 'blue'}>
+                {bootstrap.appMode === 'single_user' ? '本机单人免登' : '团队/云端协作'}
+              </Tag>
+            </span>
+            <span>
+              本机 PIN 锁屏：
+              <Tag color={bootstrap.pinEnabled ? 'orange' : 'default'}>
+                {bootstrap.pinEnabled ? '已开启' : '未开启'}
+              </Tag>
+            </span>
+          </Space>
+        </Card>
+      )}
+      <Modal
+        title={pinDisableMode ? '关闭本机锁屏 PIN' : bootstrap?.pinEnabled ? '修改本机锁屏 PIN' : '开启本机锁屏 PIN'}
+        open={pinModalOpen}
+        onCancel={() => setPinModalOpen(false)}
+        onOk={submitPin}
+        confirmLoading={pinSubmitting}
+      >
+        <Form form={pinForm} layout="vertical">
+          {bootstrap?.pinEnabled && (
+            <Form.Item
+              name="currentPin"
+              label="当前 PIN"
+              rules={[{ required: true, message: '请输入当前 PIN' }]}
+            >
+              <Input.Password placeholder="请输入当前 PIN" />
+            </Form.Item>
+          )}
+          {!pinDisableMode && (
+            <Form.Item
+              name="pin"
+              label="新 PIN（4-16 位）"
+              rules={[
+                { required: true, message: '请输入新 PIN' },
+                { min: 4, max: 16, message: 'PIN 长度需为 4-16 位' },
+              ]}
+            >
+              <Input.Password placeholder="请输入 4-16 位新 PIN" />
+            </Form.Item>
+          )}
+        </Form>
+      </Modal>
     <Row gutter={16}>
       <Col xs={24} lg={7}>
         <Card title="参数分组">
@@ -527,6 +671,7 @@ function ParamsTab() {
         </Card>
       </Col>
     </Row>
+    </>
   );
 }
 

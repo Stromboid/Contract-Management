@@ -31,7 +31,21 @@ const WEAK_PASSWORDS: &[&str] = &[
 ];
 
 pub fn is_secret_param_key(key: &str) -> bool {
-    matches!(key.trim(), "ai.apiKey" | "s3_secret")
+    matches!(
+        key.trim(),
+        "ai.apiKey" | "s3_secret" | "local.pin_hash" | "local.cloud_token"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudBindingInfo {
+    pub server_url: String,
+    pub user_id: String,
+    pub username: String,
+    pub token: String,
+    pub auth_expired: bool,
+    pub last_sync_at: Option<i64>,
+    pub cloud_project_id: Option<String>,
 }
 
 pub fn check_password_strength(password: &str) -> Option<&'static str> {
@@ -1003,6 +1017,225 @@ impl LocalStore {
         }
         tx.commit().await.map_err(db_err)?;
         self.list_sys_params().await
+    }
+
+    pub async fn get_internal_param(&self, key: &str) -> DomainResult<Option<String>> {
+        let val: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM sys_params WHERE key = ? AND deleted = 0 LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(val)
+    }
+
+    pub async fn set_internal_param(&self, key: &str, value: &str) -> DomainResult<()> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let exist: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM sys_params WHERE key = ? AND deleted = 0 LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(eid) = exist {
+            sqlx::query(
+                "UPDATE sys_params SET value = ?, version = version + 1, synced = 0, updated_at = ? WHERE id = ?",
+            )
+            .bind(value)
+            .bind(now)
+            .bind(&eid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO sys_params (id, key, value, remark, version, synced, deleted, created_at, updated_at)
+                 VALUES (?, ?, ?, NULL, 0, 0, 0, ?, ?)",
+            )
+            .bind(Uuid::new_v4().simple().to_string())
+            .bind(key)
+            .bind(value)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn save_cloud_binding(
+        &self,
+        server_url: &str,
+        user_id: &str,
+        username: &str,
+        token: &str,
+    ) -> DomainResult<()> {
+        let encrypted = crate::local::secret::protect_secret(token);
+        self.set_internal_param("local.cloud_server_url", server_url.trim_end_matches('/'))
+            .await?;
+        self.set_internal_param("local.cloud_user_id", user_id).await?;
+        self.set_internal_param("local.cloud_username", username).await?;
+        self.set_internal_param("local.cloud_token", &encrypted).await?;
+        self.set_internal_param("local.cloud_auth_expired", "false").await?;
+        Ok(())
+    }
+
+    pub async fn get_cloud_binding(&self) -> DomainResult<Option<CloudBindingInfo>> {
+        let server_url = self
+            .get_internal_param("local.cloud_server_url")
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let username = self
+            .get_internal_param("local.cloud_username")
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (Some(server_url), Some(username)) = (server_url, username) else {
+            return Ok(None);
+        };
+        let user_id = self
+            .get_internal_param("local.cloud_user_id")
+            .await?
+            .unwrap_or_default();
+        let stored_tok = self
+            .get_internal_param("local.cloud_token")
+            .await?
+            .unwrap_or_default();
+        let token = if stored_tok.is_empty() {
+            String::new()
+        } else {
+            crate::local::secret::unprotect_secret(&stored_tok).unwrap_or_default()
+        };
+        let auth_expired = self
+            .get_internal_param("local.cloud_auth_expired")
+            .await?
+            .map(|s| s == "true" || s == "1")
+            .unwrap_or(false)
+            || token.is_empty();
+        let cloud_project_id = self
+            .get_internal_param("local.cloud_project_id")
+            .await?
+            .filter(|s| !s.trim().is_empty());
+        let last_sync_at = self
+            .get_meta("last_sync_at")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok());
+        Ok(Some(CloudBindingInfo {
+            server_url,
+            user_id,
+            username,
+            token,
+            auth_expired,
+            last_sync_at,
+            cloud_project_id,
+        }))
+    }
+
+    pub async fn set_cloud_auth_expired(&self, expired: bool) -> DomainResult<()> {
+        self.set_internal_param(
+            "local.cloud_auth_expired",
+            if expired { "true" } else { "false" },
+        )
+        .await
+    }
+
+    pub async fn clear_cloud_binding(&self) -> DomainResult<()> {
+        self.set_internal_param("local.cloud_token", "").await?;
+        self.set_internal_param("local.cloud_auth_expired", "false")
+            .await?;
+        self.set_internal_param("local.cloud_username", "").await?;
+        self.set_internal_param("local.cloud_user_id", "").await?;
+        Ok(())
+    }
+
+    pub async fn count_unsynced_local_changes(&self) -> DomainResult<i64> {
+        let mut total: i64 = 0;
+        for tbl in [
+            "projects",
+            "suppliers",
+            "contracts",
+            "settlements",
+            "invoices",
+            "payment_records",
+            "receipt_orders",
+            "daily_reports",
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {} WHERE synced = 0", tbl);
+            let cnt: i64 = sqlx::query_scalar(&sql)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+            total += cnt;
+        }
+        Ok(total)
+    }
+
+    pub async fn get_local_data_summary(&self) -> DomainResult<Value> {
+        let count_tbl = |sql: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0)
+        };
+        let projects = count_tbl("SELECT COUNT(*) FROM projects WHERE deleted = 0").await;
+        let suppliers = count_tbl("SELECT COUNT(*) FROM suppliers WHERE deleted = 0").await;
+        let contracts = count_tbl("SELECT COUNT(*) FROM contracts WHERE deleted = 0").await;
+        let settlements = count_tbl("SELECT COUNT(*) FROM settlements WHERE deleted = 0").await;
+        let invoices = count_tbl("SELECT COUNT(*) FROM invoices WHERE deleted = 0").await;
+        let files = count_tbl("SELECT COUNT(*) FROM files").await;
+        Ok(serde_json::json!({
+            "projects": projects,
+            "suppliers": suppliers,
+            "contracts": contracts,
+            "settlements": settlements,
+            "invoices": invoices,
+            "files": files,
+        }))
+    }
+
+    pub async fn remap_local_creator_and_mark_unsynced(
+        &self,
+        old_user_id: &str,
+        new_user_id: &str,
+    ) -> DomainResult<i64> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut updated: i64 = 0;
+        for tbl in ["contracts", "settlements", "daily_reports", "receipt_orders"] {
+            let sql = format!(
+                "UPDATE {} SET created_by = ?, synced = 0 WHERE (created_by = ? OR created_by = 'admin' OR created_by IS NULL OR created_by = '') AND deleted = 0",
+                tbl
+            );
+            if let Ok(r) = sqlx::query(&sql)
+                .bind(new_user_id)
+                .bind(old_user_id)
+                .execute(&mut *tx)
+                .await
+            {
+                updated += r.rows_affected() as i64;
+            }
+        }
+        for tbl in [
+            "projects",
+            "suppliers",
+            "invoices",
+            "payment_records",
+            "final_settlements",
+        ] {
+            let sql = format!("UPDATE {} SET synced = 0 WHERE deleted = 0", tbl);
+            if let Ok(r) = sqlx::query(&sql).execute(&mut *tx).await {
+                updated += r.rows_affected() as i64;
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
     }
 
     // ---------------- Logs & MCP Audit ----------------

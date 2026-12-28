@@ -102,11 +102,37 @@ function LegacyContractsRedirect() {
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
+  const bootstrap = useAuthStore((s) => s.bootstrap);
+  const bootstrapLoaded = useAuthStore((s) => s.bootstrapLoaded);
+  const fetchBootstrap = useAuthStore((s) => s.fetchBootstrap);
+  const autoLoginLocal = useAuthStore((s) => s.autoLoginLocal);
   const loadProfile = useAuthStore((s) => s.loadProfile);
   const location = useLocation();
   // 有 token 但内存中的用户信息为空（刷新页面 / 新标签页）时，先恢复会话再渲染，
   // 否则菜单按权限过滤后为空、项目切换与用户信息都会丢失。
   const [ready, setReady] = useState(false);
+  const [autoTried, setAutoTried] = useState(false);
+
+  useEffect(() => {
+    if (token || bootstrapLoaded) return;
+    fetchBootstrap().catch(() => undefined);
+  }, [token, bootstrapLoaded, fetchBootstrap]);
+
+  useEffect(() => {
+    if (token || !bootstrapLoaded || autoTried) return;
+    if (bootstrap?.isLocalServer && bootstrap.appMode === 'single_user' && !bootstrap.pinEnabled) {
+      let alive = true;
+      autoLoginLocal()
+        .catch(() => undefined)
+        .finally(() => {
+          if (alive) setAutoTried(true);
+        });
+      return () => {
+        alive = false;
+      };
+    }
+    setAutoTried(true);
+  }, [token, bootstrapLoaded, bootstrap, autoTried, autoLoginLocal]);
 
   useEffect(() => {
     if (!token) return;
@@ -125,7 +151,18 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
     };
   }, [token, user, loadProfile]);
 
-  if (!token) return <Navigate to="/login" state={{ from: location }} replace />;
+  if (!token) {
+    const canAutoLogin =
+      !bootstrapLoaded ||
+      (!autoTried &&
+        bootstrap?.isLocalServer &&
+        bootstrap.appMode === 'single_user' &&
+        !bootstrap.pinEnabled);
+    if (canAutoLogin) {
+      return <Spin size="large" fullscreen tip="正在初始化工作台…" />;
+    }
+    return <Navigate to="/login" state={{ from: location }} replace />;
+  }
   if (!ready) return <Spin size="large" fullscreen tip="正在恢复登录状态…" />;
   return <>{children}</>;
 }

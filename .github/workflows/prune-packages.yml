@@ -1,0 +1,140 @@
+# GitHub Packages（ghcr.io）激进清理：
+# - 仅保留 `latest` 与正式版本标签（`v*` 或语义化版本号 `X.Y.Z`）
+# - 删除全部无标签（untagged）镜像与历史 `sha-*` / `pr-*` 镜像版本
+# - 触发时机：镜像构建推送完成后、每周定时巡检、或手动 Run workflow 立即清理历史积压
+name: Prune GitHub Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅演练打印待删除版本，不实际删除'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_run:
+    workflows: ['Build and Push CMS Image']
+    types: [completed]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  prune-container-packages:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Prune untagged and non-release container versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_FULL: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: |
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process');
+
+          function ghApi(path, method = 'GET') {
+            const args = ['api', '-X', method, path];
+            return execFileSync('gh', args, { encoding: 'utf8' });
+          }
+
+          function ghApiJson(path) {
+            return JSON.parse(ghApi(path, 'GET'));
+          }
+
+          const repoFull = process.env.REPO_FULL.toLowerCase();
+          const owner = process.env.OWNER;
+          const dryRun = process.env.DRY_RUN === 'true';
+
+          // 优先查当前仓库关联的 container packages（个人/组织均兼容）
+          let packages = [];
+          for (const base of [
+            `/users/${owner}/packages?package_type=container&per_page=100`,
+            `/orgs/${owner}/packages?package_type=container&per_page=100`,
+          ]) {
+            try {
+              const list = ghApiJson(base);
+              if (Array.isArray(list)) {
+                packages = list.filter((p) => (p.repository?.full_name || '').toLowerCase() === repoFull);
+                if (packages.length > 0) break;
+              }
+            } catch {
+              // 忽略不匹配的类型（个人账号 vs 组织账号）
+            }
+          }
+
+          if (packages.length === 0) {
+            console.log(`No container packages found for ${repoFull}`);
+            process.exit(0);
+          }
+
+          const keepTagRe = /^(latest|v?\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?)$/;
+          let totalDeleted = 0;
+
+          for (const pkg of packages) {
+            const pkgEnc = encodeURIComponent(pkg.name);
+            let page = 1;
+            const toDelete = [];
+            let kept = 0;
+
+            while (true) {
+              let versions = [];
+              for (const vBase of [
+                `/users/${owner}/packages/container/${pkgEnc}/versions?per_page=100&page=${page}`,
+                `/orgs/${owner}/packages/container/${pkgEnc}/versions?per_page=100&page=${page}`,
+              ]) {
+                try {
+                  versions = ghApiJson(vBase);
+                  if (Array.isArray(versions)) break;
+                } catch {
+                  versions = [];
+                }
+              }
+              if (!Array.isArray(versions) || versions.length === 0) break;
+
+              for (const v of versions) {
+                const tags = v.metadata?.container?.tags || [];
+                const shouldKeep = tags.some((t) => keepTagRe.test(t));
+                if (shouldKeep) {
+                  kept += 1;
+                } else {
+                  toDelete.push({ id: v.id, tags });
+                }
+              }
+              if (versions.length < 100) break;
+              page += 1;
+            }
+
+            console.log(`[${pkg.name}] keep=${kept}, prune=${toDelete.length} (dryRun=${dryRun})`);
+            for (const item of toDelete) {
+              const label = item.tags.length ? item.tags.join(',') : '<untagged>';
+              if (dryRun) {
+                console.log(`  [dry-run] would delete version ${item.id} (${label})`);
+                continue;
+              }
+              let deleted = false;
+              for (const dBase of [
+                `/users/${owner}/packages/container/${pkgEnc}/versions/${item.id}`,
+                `/orgs/${owner}/packages/container/${pkgEnc}/versions/${item.id}`,
+              ]) {
+                try {
+                  ghApi(dBase, 'DELETE');
+                  deleted = true;
+                  totalDeleted += 1;
+                  console.log(`  deleted version ${item.id} (${label})`);
+                  break;
+                } catch {
+                  // 尝试另一种路径
+                }
+              }
+              if (!deleted) {
+                console.warn(`  failed to delete version ${item.id} (${label})`);
+              }
+            }
+          }
+
+          console.log(`Done. Total deleted: ${totalDeleted}`);
+          EOF

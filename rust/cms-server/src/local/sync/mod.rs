@@ -9,6 +9,9 @@
 
 pub mod adapter;
 pub mod entities;
+pub mod http_sync;
+
+pub use http_sync::run_http_sync;
 
 use crate::local::s3::{S3Client, S3Config, S3Object};
 use crate::local::store::{content_type_for_key, now_ms, safe_join, FileRecord, LocalStore};

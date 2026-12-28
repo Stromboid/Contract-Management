@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { message } from '@/utils/antdStatic';
 import { useAuthStore } from '@/store/auth';
+import { useCloudSyncStore } from '@/store/cloudSync';
 import { API_CODE, isProjectStaleCode } from '@/constants/apiCodes';
 
 const http = axios.create({
@@ -28,6 +29,10 @@ http.interceptors.response.use(
       if (body.code === API_CODE.OK) return body.data;
       message.error(body.message || '请求失败');
       if (body.code === API_CODE.UNAUTHORIZED) {
+        if ((res.config as any)?.cloudSyncRequest) {
+          useCloudSyncStore.getState().markAuthExpired();
+          return Promise.reject(new Error(body.message || '云端同步登录已过期'));
+        }
         if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
           // 走完整的登出清理（菜单缓存/标签属于上一个会话），而不是只删 token——
           // 否则「登录已失效 → 重新登录」后残留的标签/菜单与失效项目 id 会引发一连串报错。
@@ -58,6 +63,26 @@ http.interceptors.response.use(
     // 走完整的 store.logout()：清 token/项目 id/菜单缓存/标签，再跳登录页。
     const bizCode: unknown = body && typeof body === 'object' && 'code' in body ? (body as any).code : undefined;
     if (status === 401 || bizCode === API_CODE.UNAUTHORIZED) {
+      if ((error?.config as any)?.cloudSyncRequest) {
+        useCloudSyncStore.getState().markAuthExpired();
+        return Promise.reject(new Error('云端同步登录已过期'));
+      }
+      const authState = useAuthStore.getState();
+      if (
+        authState.bootstrap?.isLocalServer &&
+        authState.bootstrap.appMode === 'single_user' &&
+        !authState.bootstrap.pinEnabled &&
+        !(error?.config as any)?._localAutoRetried &&
+        !String(error?.config?.url || '').includes('/local/auth/auto-login')
+      ) {
+        try {
+          await authState.autoLoginLocal();
+          (error.config as any)._localAutoRetried = true;
+          return http(error.config);
+        } catch {
+          // 自动续签失败则走正常过期提示
+        }
+      }
       message.error(typeof msg === 'string' ? msg : '登录已失效，请重新登录');
       if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
         useAuthStore.getState().logout();
@@ -81,7 +106,9 @@ http.interceptors.response.use(
         // 刷新失败（如 token 也过期）→ 走普通错误提示
       }
     }
-    message.error(msg);
+    if (!(error?.config as any)?.silentError) {
+      message.error(msg);
+    }
     return Promise.reject(error);
   },
 );

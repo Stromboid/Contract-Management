@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Card, Col, Descriptions, Form, Input, Row, Space, Statistic, Switch, Tag, Typography } from 'antd';
-import { CloudSyncOutlined, ReloadOutlined, SaveOutlined, ApiOutlined, SaveFilled } from '@ant-design/icons';
+import { CloudSyncOutlined, ReloadOutlined, SaveOutlined, ApiOutlined, SaveFilled, CloudServerOutlined, DisconnectOutlined } from '@ant-design/icons';
 import { http } from '@/api/http';
 import { message } from '@/utils/antdStatic';
 import { formatDateTime } from '@/utils/money';
 import { Can } from '@/components/Can';
+import { CloudBindModal } from '@/components/CloudBindModal';
+import { useCloudSyncStore } from '@/store/cloudSync';
 
 const { Title, Text } = Typography;
 
@@ -62,6 +64,9 @@ export function LocalSync() {
   const [backingUp, setBackingUp] = useState(false);
   const [lastBackupPath, setLastBackupPath] = useState<string>('');
   const [lastError, setLastError] = useState<string>('');
+  const [bindModalOpen, setBindModalOpen] = useState(false);
+  const [httpSyncing, setHttpSyncing] = useState(false);
+  const cloudSync = useCloudSyncStore();
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -164,12 +169,95 @@ export function LocalSync() {
     }
   };
 
+  const runHttpSyncNow = async () => {
+    if (httpSyncing) return;
+    setHttpSyncing(true);
+    setLastError('');
+    try {
+      const rep: any = await http.post('/local/cloud/sync', {}, { cloudSyncRequest: true } as any);
+      message.success(`云端同步完成：推送 ${rep?.pushed ?? 0} 条，拉取 ${rep?.pulled ?? 0} 条，附件 ${rep?.filesUploaded ?? 0} 个`);
+      await Promise.all([loadStatus(), cloudSync.refreshStatus()]);
+    } catch (e) {
+      setLastError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHttpSyncing(false);
+    }
+  };
+
   const report = status?.lastReport;
   return (
     <div className="page-container">
       <Title level={4} style={{ marginTop: 0 }}>
-        <CloudSyncOutlined /> 本地独立 · S3 云同步
+        <CloudSyncOutlined /> 云端与多端同步中心
       </Title>
+
+      <Card
+        title={
+          <Space>
+            <CloudServerOutlined />
+            <span>云服务器 / NAS 登录同步（推荐）</span>
+          </Space>
+        }
+        style={{ marginBottom: 16 }}
+        extra={
+          cloudSync.connected ? (
+            cloudSync.authExpired ? (
+              <Tag color="error">登录已过期</Tag>
+            ) : (
+              <Tag color="green">已连接</Tag>
+            )
+          ) : (
+            <Tag>未绑定（纯本机模式）</Tag>
+          )
+        }
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Text type="secondary">
+            通过登录自部署 NAS 或云端 cms-server 即可实现多端增量同步；S3 桶与网盘存储统一由服务端托管，客户端无需配置密钥。
+          </Text>
+          {cloudSync.connected && (
+            <Descriptions size="small" column={4} bordered>
+              <Descriptions.Item label="服务器">{cloudSync.serverUrl || '-'}</Descriptions.Item>
+              <Descriptions.Item label="云端账号">{cloudSync.username || '-'}</Descriptions.Item>
+              <Descriptions.Item label="关联项目">{cloudSync.cloudProjectId || '默认'}</Descriptions.Item>
+              <Descriptions.Item label="本地待传">{cloudSync.pendingCount} 条</Descriptions.Item>
+            </Descriptions>
+          )}
+          <Space>
+            <Can code="system:config">
+              <>
+                <Button type="primary" icon={<CloudServerOutlined />} onClick={() => setBindModalOpen(true)}>
+                  {cloudSync.connected ? '切换 / 重新绑定云端' : '登录并绑定云端 / NAS'}
+                </Button>
+                {cloudSync.connected && !cloudSync.authExpired && (
+                  <Button icon={<CloudSyncOutlined />} loading={httpSyncing} onClick={() => void runHttpSyncNow()}>
+                    立即同步
+                  </Button>
+                )}
+                {cloudSync.connected && cloudSync.authExpired && (
+                  <Button type="primary" danger onClick={cloudSync.openReauth}>
+                    重新登录恢复同步
+                  </Button>
+                )}
+                {cloudSync.connected && (
+                  <Button
+                    icon={<DisconnectOutlined />}
+                    onClick={() => void cloudSync.disconnectCloud().then(() => message.success('已断开云端绑定'))}
+                  >
+                    断开绑定
+                  </Button>
+                )}
+              </>
+            </Can>
+          </Space>
+        </Space>
+      </Card>
+
+      <CloudBindModal
+        open={bindModalOpen}
+        onClose={() => setBindModalOpen(false)}
+        onBound={() => void loadStatus()}
+      />
       <Alert
         type="info"
         showIcon

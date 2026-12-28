@@ -743,6 +743,33 @@ impl LocalStore {
         }))
     }
 
+    pub async fn find_default_local_admin(&self) -> DomainResult<Option<LocalUser>> {
+        let row = sqlx::query(
+            "SELECT id, username, password_hash, real_name, phone, email, is_super_admin, status, token_version, last_login_at, created_at, updated_at
+             FROM users
+             WHERE is_super_admin = 1 AND status = 1 AND COALESCE(deleted, 0) = 0
+             ORDER BY CASE WHEN username = 'admin' THEN 0 ELSE 1 END, created_at ASC
+             LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(row.map(|r| LocalUser {
+            id: r.try_get("id").unwrap_or_default(),
+            username: r.try_get("username").unwrap_or_default(),
+            password_hash: r.try_get("password_hash").unwrap_or_default(),
+            real_name: r.try_get("real_name").unwrap_or_default(),
+            phone: r.try_get("phone").ok().flatten(),
+            email: r.try_get("email").ok().flatten(),
+            is_super_admin: r.try_get::<i64, _>("is_super_admin").unwrap_or(0) != 0,
+            status: r.try_get("status").unwrap_or(0),
+            token_version: r.try_get("token_version").unwrap_or(0),
+            last_login_at: r.try_get("last_login_at").ok().flatten(),
+            created_at: r.try_get("created_at").unwrap_or(0),
+            updated_at: r.try_get("updated_at").unwrap_or(0),
+        }))
+    }
+
     pub async fn find_user_by_id(&self, id: &str) -> DomainResult<Option<LocalUser>> {
         let row = sqlx::query(
             "SELECT id, username, password_hash, real_name, phone, email, is_super_admin, status, token_version, last_login_at, created_at, updated_at FROM users WHERE id = ? AND COALESCE(deleted, 0) = 0",

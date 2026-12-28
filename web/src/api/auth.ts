@@ -6,8 +6,26 @@ export interface LoginResult {
   projects: any[];
 }
 
+export interface BootstrapState {
+  isLocalServer: boolean;
+  appMode: 'unset' | 'single_user' | 'cloud_bound';
+  pinEnabled: boolean;
+  cloudBound: boolean;
+  cloudServerUrl?: string | null;
+  cloudUsername?: string | null;
+}
+
 export const authApi = {
   login: (username: string, password: string) => http.post<any, LoginResult>('/auth/login', { username, password }),
+  localBootstrap: () =>
+    http.get<any, Omit<BootstrapState, 'isLocalServer'>>('/local/bootstrap', { silentError: true } as any),
+  setLocalMode: (mode: 'single_user' | 'cloud_bound') =>
+    http.post<any, { appMode: 'single_user' | 'cloud_bound' }>('/local/bootstrap/mode', { mode }),
+  autoLoginLocal: (pin?: string) =>
+    http.post<any, LoginResult>('/local/auth/auto-login', pin ? { pin } : {}),
+  setupLocalPin: (data: { enabled: boolean; pin?: string; currentPin?: string }) =>
+    http.post<any, { pinEnabled: boolean }>('/local/pin/setup', data),
+  verifyLocalPin: (pin: string) => http.post<any, boolean>('/local/pin/verify', { pin }),
   profile: () => http.get<any, any>('/auth/profile'),
   /** 为已有本地 token 的会话补发文件 httpOnly Cookie（启动时调用） */
   fileSession: () => http.get<any, any>('/auth/file-session'),

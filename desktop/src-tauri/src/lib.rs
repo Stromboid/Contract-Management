@@ -226,11 +226,63 @@ fn io_err(msg: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.to_string())
 }
 
+#[tauri::command]
+async fn check_app_update(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let current = app.package_info().version.to_string();
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "available": false,
+                "currentVersion": current,
+                "reason": format!("更新通道未配置: {}", e),
+            }));
+        }
+    };
+    match updater.check().await {
+        Ok(Some(update)) => Ok(serde_json::json!({
+            "available": true,
+            "currentVersion": current,
+            "version": update.version,
+            "body": update.body,
+            "date": update.date.map(|d| d.to_string()),
+        })),
+        Ok(None) => Ok(serde_json::json!({
+            "available": false,
+            "currentVersion": current,
+        })),
+        Err(e) => Err(format!("检查更新失败: {}", e)),
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app
+        .updater()
+        .map_err(|e| format!("更新通道未配置: {}", e))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("检查更新失败: {}", e))?
+    else {
+        return Ok(false);
+    };
+    update
+        .download_and_install(|_chunk, _total| {}, || {})
+        .await
+        .map_err(|e| format!("下载或安装更新失败: {}", e))?;
+    app.restart();
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let platform = create_platform_adapter();
             let outbox = open_outbox(app, platform.as_ref())?;
@@ -267,10 +319,25 @@ pub fn run() {
             ))
             .map_err(io_err)?;
             let server = cms_server::local::spawn_local_server(store).map_err(io_err)?;
-            let url: tauri::Url = format!("{}/", server.base_url)
+            let dev_web_url = if cfg!(debug_assertions) {
+                std::env::var("CMS_DEV_WEB_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let initial_url_str = dev_web_url
+                .clone()
+                .unwrap_or_else(|| format!("{}/", server.base_url));
+            let url: tauri::Url = initial_url_str
                 .parse()
                 .map_err(|e| io_err(format!("非法本地服务地址: {}", e)))?;
             let allowed_origin = url.origin();
+            let api_origin = format!("{}/", server.base_url)
+                .parse::<tauri::Url>()
+                .ok()
+                .map(|u| u.origin());
 
             let local_db_path = db_path.to_string_lossy().to_string();
             let local_files_dir = files_dir.to_string_lossy().to_string();
@@ -293,7 +360,10 @@ pub fn run() {
                 .min_inner_size(1024.0, 700.0)
                 .resizable(true)
                 .center()
-                .on_navigation(move |nav_url| nav_url.origin() == allowed_origin)
+                .on_navigation(move |nav_url| {
+                    nav_url.origin() == allowed_origin
+                        || api_origin.as_ref().map(|o| o == &nav_url.origin()).unwrap_or(false)
+                })
                 .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
             // Windows 桌面习惯：点关闭按钮隐藏到系统托盘，托盘菜单「退出」才真正退出
@@ -309,6 +379,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_info,
+            check_app_update,
+            install_app_update,
             outbox_enqueue,
             outbox_list,
             outbox_pending,
