@@ -16,6 +16,9 @@ echarts.use([
 ]);
 
 /** 按需引入的 ECharts 封装，避免全量打包所有图表与渲染器。 */
+const EChartsCoreComponent =
+  (ReactEChartsCore as unknown as { default?: typeof ReactEChartsCore })?.default ?? ReactEChartsCore;
+
 export function EChartBox(props: Omit<EChartsReactProps, 'echarts'>) {
-  return <ReactEChartsCore echarts={echarts} {...props} />;
+  return <EChartsCoreComponent echarts={echarts} {...props} />;
 }

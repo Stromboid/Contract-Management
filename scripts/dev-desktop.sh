@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-API_PORT="${CMS_LOCAL_PORT:-13579}"
+API_PORT="${CMS_LOCAL_PORT:-18579}"
 WEB_PORT="${CMS_VITE_PORT:-5173}"
 
 export CMS_LOCAL_PORT="$API_PORT"

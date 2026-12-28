@@ -258,7 +258,7 @@ export function CloudBindModal({ open, onClose, onBound }: CloudBindModalProps) 
                 type="primary"
                 onClick={() => {
                   resetAndClose();
-                  navigate('/offline-conflicts');
+                  navigate('/offline/conflicts');
                 }}
               >
                 前往冲突中心裁决
