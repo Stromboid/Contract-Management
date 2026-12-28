@@ -3,7 +3,7 @@ import { formatNumber } from '@/utils/money';
 import { formatAmount } from '@/utils/money';
 import { formatMoney } from '@/utils/money';
 import { withToken } from '../utils/download';
-import { Card, Table, Button, Form, Input, Select, Space, Popconfirm, Row, Col, Alert, Statistic } from 'antd';
+import { Card, Table, Button, Form, Input, Select, Space, Popconfirm, Row, Col, Alert, Statistic, Modal } from 'antd';
 import { message } from '@/utils/antdStatic';
 import { PlusOutlined, SearchOutlined, ExportOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
@@ -72,6 +72,39 @@ function AssetList({ suppliers, units }: { suppliers: any[]; units: any[] }) {
     if (tabRefresh) reload();
   }, [tabRefresh, reload]);
 
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const l1Summary = useMemo(() => {
+    const map = new Map<string, { type: string; inUseQ: number; inUseA: number; idleQ: number; idleA: number; scrapQ: number; lostQ: number; totalA: number }>();
+    for (const r of list || []) {
+      const k = r.categoryL1Code || '未分类';
+      if (!map.has(k)) map.set(k, { type: k, inUseQ: 0, inUseA: 0, idleQ: 0, idleA: 0, scrapQ: 0, lostQ: 0, totalA: 0 });
+      const it = map.get(k)!;
+      it.inUseQ += Number(r.inUseQty || 0);
+      it.inUseA += Number(r.inUseAmount || 0);
+      it.idleQ += Number(r.idleQty || 0);
+      it.idleA += Number(r.idleAmount || 0);
+      it.scrapQ += Number(r.scrapQty || 0);
+      it.lostQ += Number(r.lostQty || 0);
+      it.totalA += Number(r.inUseAmount || 0) + Number(r.idleAmount || 0);
+    }
+    return Array.from(map.values());
+  }, [list]);
+
+  const focusSummary = useMemo(() => {
+    const map = new Map<string, { type: string; qty: number; origA: number; presentA: number; benefitA: number }>();
+    for (const r of list || []) {
+      const k = r.categoryFocusCode || '常规资产';
+      if (!map.has(k)) map.set(k, { type: k, qty: 0, origA: 0, presentA: 0, benefitA: 0 });
+      const it = map.get(k)!;
+      it.qty += Number(r.qty || 0);
+      it.origA += Number(r.originalTotal || 0);
+      it.presentA += Number(r.totalAmount || 0);
+      it.benefitA += Math.max(0, Number(r.originalTotal || 0) - Number(r.transferOutAmount || 0));
+    }
+    return Array.from(map.values());
+  }, [list]);
+
   /** 物资进出场汇总（只做物资；费用行单独统计，2026-10-18） */
   const [flow, setFlow] = useState<any>(null);
   useEffect(() => {
@@ -139,27 +172,53 @@ function AssetList({ suppliers, units }: { suppliers: any[]; units: any[] }) {
       <Row gutter={[12, 12]} style={{ marginBottom: 16 }}>
         <Col xs={24} md={8}>
           <Card size="small">
-            <Statistic
-              title="进场（采购 / 调入）"
-              value={(flow?.inQty ?? undefined) as any}
-              formatter={(v) => qty(v)}
-              suffix={<span style={{ fontSize: 12 }}>数量 · 金额 {yuan(flow?.inAmount)}</span>}
-            />
+            <Statistic title="项目资产总现值" value={yuan(l1Summary.reduce((s, x) => s + x.totalA, 0))} />
           </Card>
         </Col>
         <Col xs={24} md={8}>
           <Card size="small">
-            <Statistic
-              title="出场（调出 / 处置）"
-              value={(flow?.outQty ?? undefined) as any}
-              formatter={(v) => qty(v)}
-              suffix={<span style={{ fontSize: 12 }}>数量 · 金额 {yuan(flow?.outAmount)}</span>}
-            />
+            <Statistic title="调入资产效益（原值 - 调入价）" value={yuan(focusSummary.reduce((s, x) => s + x.benefitA, 0))} />
           </Card>
         </Col>
         <Col xs={24} md={8}>
           <Card size="small">
             <Statistic title="费用（调入费 / 维保费）" value={yuan(flow?.feeAmount)} />
+          </Card>
+        </Col>
+      </Row>
+      <Row gutter={[12, 12]} style={{ marginBottom: 16 }}>
+        <Col xs={24} lg={12}>
+          <Card size="small" title="资产统计分析表（一级资产类型）">
+            <Table
+              size="small"
+              rowKey="type"
+              pagination={false}
+              dataSource={l1Summary}
+              columns={[
+                { title: '一级资产类型', dataIndex: 'type', render: (v) => <DictTag typeCode="asset_category_l1" value={v} /> },
+                { title: '在用(数/额)', render: (_, r) => `${qty(r.inUseQ)} / ${yuan(r.inUseA)}` },
+                { title: '闲置(数/额)', render: (_, r) => `${qty(r.idleQ)} / ${yuan(r.idleA)}` },
+                { title: '报废/丢失', render: (_, r) => `${qty(r.scrapQ)} / ${qty(r.lostQ)}` },
+                { title: '现值合计', dataIndex: 'totalA', align: 'right' as const, render: (v) => yuan(v) },
+              ]}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card size="small" title="资产统计分析表（重点关注资产类型）">
+            <Table
+              size="small"
+              rowKey="type"
+              pagination={false}
+              dataSource={focusSummary}
+              columns={[
+                { title: '重点关注资产类型', dataIndex: 'type', render: (v) => <DictTag typeCode="asset_category_focus" value={v} /> },
+                { title: '总数量', dataIndex: 'qty', align: 'right' as const, render: qty },
+                { title: '原值总额', dataIndex: 'origA', align: 'right' as const, render: yuan },
+                { title: '当前现值', dataIndex: 'presentA', align: 'right' as const, render: yuan },
+                { title: '调入效益', dataIndex: 'benefitA', align: 'right' as const, render: yuan },
+              ]}
+            />
           </Card>
         </Col>
       </Row>
@@ -185,6 +244,7 @@ function AssetList({ suppliers, units }: { suppliers: any[]; units: any[] }) {
 
       <div style={{ marginBottom: 16, textAlign: 'right' }}>
         <Space>
+          <Button onClick={() => setGuideOpen(true)}>填报说明</Button>
           <Can code="asset:edit">
             <ImportButton moduleName="资产管理台账" templateUrl={assetApi.templateUrl()} uploadUrl={assetApi.importUrl()} validateUrl={assetApi.validateUrl()} onDone={reload} />
           </Can>
@@ -203,6 +263,13 @@ function AssetList({ suppliers, units }: { suppliers: any[]; units: any[] }) {
         scroll={{ x: 2600 }}
         columns={visibleColumns}
       />
+      <Modal title="资产管理台账填报说明" open={guideOpen} onCancel={() => setGuideOpen(false)} footer={null} width={640}>
+        <Space direction="vertical" size={8}>
+          <div>1. <b>入账口径</b>：物资日报中勾选「是否资产 = 是」并填写资产监管部门/人员及状态后，自动同步至资产管理台账。</div>
+          <div>2. <b>状态分类</b>：按「在用、闲置、报废、丢失」分项统计数量与现值。</div>
+          <div>3. <b>调入资产效益</b> =（原值单价 - 调出进场单价）× 进场在用/闲置数量，体现周转复用创效。</div>
+        </Space>
+      </Modal>
     </Card>
     </div>
   );

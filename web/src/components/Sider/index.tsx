@@ -18,7 +18,7 @@ const { Sider } = Layout;
 /** 侧栏宽度（展开态），抽屉模式复用同一宽度 */
 const SIDER_WIDTH = 220;
 /** 侧栏底色（与 index.less 的 @app-sider-bg 保持一致，抽屉 body 需显式设置） */
-const SIDER_BG = 'var(--cms-surface-dark)';
+const SIDER_BG = 'var(--cms-paper)';
 
 /**
  * 左侧侧边导航栏（Sider）
@@ -169,7 +169,7 @@ export function AppSider({
   return (
     <Sider
       className={`app-sider${collapsed ? ' is-collapsed' : ''}`}
-      theme="dark"
+      theme="light"
       width={SIDER_WIDTH}
       collapsedWidth={80}
       collapsed={collapsed}

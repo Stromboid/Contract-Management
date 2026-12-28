@@ -11,63 +11,63 @@
  * ============================================================================ */
 
 :root {
-  /* 色板（与 theme.ts 的 palette 一一对应） */
-  --cms-primary: #cc785c;
-  --cms-primary-active: #a9583e;
-  --cms-primary-disabled: #e6dfd8;
+  /* 色板（与 theme.ts 的 palette 一一对应：V32 暖灰画布 + 深青主色 + 纯白卡片） */
+  --cms-primary: #0F766E;
+  --cms-primary-active: #0D655E;
+  --cms-primary-disabled: #CFCAC0;
 
-  --cms-canvas: #faf9f5;
-  --cms-surface-soft: #f5f0e8;
-  --cms-surface-card: #efe9de;
-  --cms-surface-cream-strong: #e8e0d2;
-  --cms-surface-dark: #181715;
-  --cms-surface-dark-elevated: #252320;
-  --cms-surface-dark-soft: #1f1e1b;
+  --cms-canvas: #F6F5F0;
+  --cms-surface-soft: #FAF9F5;
+  --cms-surface-card: #EFEDE6;
+  --cms-surface-cream-strong: #E4E1D8;
+  --cms-surface-dark: #14181F;
+  --cms-surface-dark-elevated: #1E242E;
+  --cms-surface-dark-soft: #191E27;
 
-  --cms-hairline: #e6dfd8;
-  --cms-hairline-soft: #ebe6df;
+  --cms-hairline: #E4E1D8;
+  --cms-hairline-soft: #EDEAE2;
 
-  --cms-ink: #141413;
-  --cms-body-strong: #252523;
-  --cms-body: #3d3d3a;
-  --cms-muted: #6c6a64;
-  --cms-muted-soft: #8e8b82;
+  --cms-ink: #14181F;
+  --cms-body-strong: #1E242E;
+  --cms-body: #14181F;
+  --cms-muted: #5A6270;
+  --cms-muted-soft: #8C93A0;
   --cms-on-primary: #ffffff;
-  --cms-on-dark: #faf9f5;
-  --cms-on-dark-soft: #a09d96;
+  --cms-on-dark: #FAF9F5;
+  --cms-on-dark-soft: #9CA3AF;
 
-  --cms-success: #5db872;
-  --cms-warning: #d4a017;
-  --cms-error: #c64545;
-  --cms-accent-teal: #5db8a6;
-  --cms-accent-amber: #e8a55a;
+  --cms-success: #047857;
+  --cms-warning: #B45309;
+  --cms-error: #B91C1C;
+  --cms-accent-teal: #0F766E;
+  --cms-accent-amber: #B45309;
 
   /* 文档纸张（预览区恒为白，不随主题） */
   --cms-paper: #ffffff;
-  --cms-paper-head: #f2f2f2;
+  --cms-paper-head: #F6F5F0;
 
   /* 语义标签色（fg 对 bg 均 ≥ 4.5:1） */
-  --cms-tone-neutral-bg: #f5f0e8;
-  --cms-tone-neutral-fg: #3d3d3a;
-  --cms-tone-neutral-bd: #e6dfd8;
-  --cms-tone-teal-bg: #e7f4f1;
-  --cms-tone-teal-fg: #2c6f61;
-  --cms-tone-teal-bd: #cbe7e0;
-  --cms-tone-amber-bg: #fbf1e0;
-  --cms-tone-amber-fg: #7d5a0e;
-  --cms-tone-amber-bd: #f0dfc2;
-  --cms-tone-success-bg: #e8f4ea;
-  --cms-tone-success-fg: #2c6b41;
-  --cms-tone-success-bd: #cde6d4;
-  --cms-tone-error-bg: #fbeae9;
-  --cms-tone-error-fg: #9c3232;
-  --cms-tone-error-bd: #f0cfcc;
-  --cms-tone-coral-bg: #f9ece7;
-  --cms-tone-coral-fg: #a9583e;
-  --cms-tone-coral-bd: #efd8cf;
-  --cms-tone-dark-bg: #252320;
-  --cms-tone-dark-fg: #faf9f5;
-  --cms-tone-dark-bd: #252320;
+  --cms-tone-neutral-bg: #EFEDE6;
+  --cms-tone-neutral-fg: #5A6270;
+  --cms-tone-neutral-bd: #E4E1D8;
+  --cms-tone-teal-bg: #ECFDF5;
+  --cms-tone-teal-fg: #0F766E;
+  --cms-tone-teal-bd: #CCFBF1;
+  --cms-tone-amber-bg: #FFFBEB;
+  --cms-tone-amber-fg: #B45309;
+  --cms-tone-amber-bd: #FDE68A;
+  --cms-tone-success-bg: #ECFDF5;
+  --cms-tone-success-fg: #047857;
+  --cms-tone-success-bd: #A7F3D0;
+  --cms-tone-error-bg: #FEF2F2;
+  --cms-tone-error-fg: #B91C1C;
+  --cms-tone-error-bd: #FECACA;
+  --cms-tone-coral-bg: #EFF6FF;
+  --cms-tone-coral-fg: #1D4ED8;
+  --cms-tone-coral-bd: #BFDBFE;
+  --cms-tone-dark-bg: #14181F;
+  --cms-tone-dark-fg: #FAF9F5;
+  --cms-tone-dark-bd: #14181F;
 
   /* 尺度 */
   --cms-radius-sm: 6px;
@@ -477,41 +477,41 @@ body {
  * ============================================================================ */
 
 .cms-header {
-  border-bottom: 1px solid rgba(230, 223, 216, 0.12);
+  border-bottom: 1px solid var(--cms-hairline);
 }
 
 .cms-header .ant-btn-text {
-  color: var(--cms-on-dark);
+  color: var(--cms-muted);
 }
 .cms-header .ant-btn-text:hover {
-  background: rgba(250, 249, 245, 0.08) !important;
-  color: var(--cms-on-dark) !important;
+  background: var(--cms-canvas) !important;
+  color: var(--cms-ink) !important;
 }
 .cms-header .ant-typography,
 .cms-header .ant-space-item > span {
-  color: var(--cms-on-dark);
+  color: var(--cms-ink);
 }
 .cms-header .ant-badge-count {
   background: var(--cms-primary);
-  box-shadow: 0 0 0 1px var(--cms-surface-dark);
+  box-shadow: 0 0 0 1px var(--cms-paper);
 }
 
-/* 顶栏里的项目切换（浅色 Select → 深墨面方案：抬高面 + 透明边） */
+/* 顶栏里的项目切换（浅色舒展方案） */
 .cms-header-select .ant-select-selector {
-  background: var(--cms-surface-dark-elevated) !important;
-  border-color: transparent !important;
+  background: var(--cms-canvas) !important;
+  border-color: var(--cms-hairline) !important;
 }
 .cms-header-select .ant-select-selection-item,
 .cms-header-select .ant-select-selection-placeholder {
-  color: var(--cms-on-dark) !important;
+  color: var(--cms-ink) !important;
 }
 .cms-header-select .ant-select-arrow,
 .cms-header-select .ant-select-clear {
-  color: var(--cms-on-dark-soft);
+  color: var(--cms-muted);
   background: transparent;
 }
 .cms-header-select:not(.ant-select-disabled):hover .ant-select-selector {
-  background: var(--cms-surface-dark-soft) !important;
+  border-color: var(--cms-primary) !important;
 }
 
 /* ============================================================================

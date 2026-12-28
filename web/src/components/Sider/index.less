@@ -7,20 +7,21 @@
 // 本文件与 `src/index.css` 是全站仅有的两个样式文件（DESIGN.md §9）。
 // ==============================================
 
-@app-sider-width: 220px;
+@app-sider-width: 248px;
 @app-sider-collapsed-width: 80px;
-@app-sider-bg: #181715; // theme.palette.surfaceDark
-@app-sider-elevated: #252320; // theme.palette.surfaceDarkElevated（选中态 / 抬高层）
-@app-sider-soft: #1f1e1b; // theme.palette.surfaceDarkSoft
-@app-sider-on: #faf9f5; // theme.palette.onDark
-@app-sider-on-soft: #a09d96; // theme.palette.onDarkSoft
-@app-coral: #cc785c; // theme.palette.primary
+@app-sider-bg: #ffffff;
+@app-sider-elevated: #ECFDF5;
+@app-sider-soft: #F6F5F0;
+@app-sider-on: #0F766E;
+@app-sider-on-soft: #5A6270;
+@app-coral: #0F766E;
 
 .app-sider {
   position: sticky !important;
   top: 0;
   height: 100vh;
   background: @app-sider-bg !important;
+  border-right: 1px solid #E4E1D8;
   transition: all 0.3s ease;
 
   // 内容纵向滚动区（Logo 与折叠按钮之间）
@@ -50,24 +51,24 @@
     cursor: pointer;
     overflow: hidden;
     white-space: nowrap;
-    border-bottom: 1px solid @app-sider-elevated;
+    border-bottom: 1px solid #E4E1D8;
 
     // 衬线字标（与页面标题同一字体声音，DESIGN.md §4）
     .sider-logo__mark {
-      color: @app-sider-on;
+      color: @app-coral;
       font-family: var(--cms-font-serif);
       font-size: 18px;
-      font-weight: 400;
+      font-weight: 600;
       letter-spacing: 1px;
       display: none;
     }
 
     .sider-logo__text {
-      color: @app-sider-on;
-      font-family: var(--cms-font-serif);
-      font-size: 17px;
-      font-weight: 400;
-      letter-spacing: 0.5px;
+      color: #14181F;
+      font-family: var(--cms-font-sans);
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
       opacity: 1;
       transition: opacity 0.3s ease;
     }
@@ -92,18 +93,18 @@
     .ant-input-affix-wrapper,
     .ant-input,
     .ant-input-group-addon {
-      background: @app-sider-elevated;
-      border-color: transparent;
+      background: @app-sider-soft;
+      border-color: #E4E1D8;
       box-shadow: none;
       color: @app-sider-on-soft;
 
       input,
       input.ant-input {
         background: transparent;
-        color: @app-sider-on-soft;
+        color: #14181F;
 
         &::placeholder {
-          color: rgba(250, 249, 245, 0.35);
+          color: #8C93A0;
         }
       }
     }

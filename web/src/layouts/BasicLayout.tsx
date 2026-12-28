@@ -156,9 +156,8 @@ export function BasicLayout() {
         <Header
           className="cms-header"
           style={{
-            padding: isMobile ? '0 8px' : '0 16px',
-            // 深墨面：与侧栏同族，内容区奶油底——页面骨架即设计文档的「深墨 ↔ 奶油」节奏
-            background: 'var(--cms-surface-dark)',
+            padding: isMobile ? '0 12px' : '0 28px',
+            background: 'var(--cms-paper)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
@@ -214,7 +213,7 @@ export function BasicLayout() {
         {/* 多页签通栏工具条（对标 XHan Admin：顶栏正下方、面包屑之上、全宽）——
             位置与样式口径见 DESIGN.md §10.1；sticky 使滚动时钉在顶栏下 */}
         <TagsView />
-        <Content style={{ margin: isMobile ? 8 : 16 }}>
+        <Content style={{ margin: isMobile ? 10 : '22px 30px 44px' }}>
           <BreadcrumbNav />
           {tabs.map((t) => {
             const element = cacheRef.current.get(t.key);
